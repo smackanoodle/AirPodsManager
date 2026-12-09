@@ -752,6 +752,14 @@ class CaseAnimation(QLabel):
         else:
             self._go(pose, pose)
 
+    def busy(self):
+        """True while frames are playing or the lid is pausing before a pull-out."""
+        return self.timer.isActive() or self.hold.isActive()
+
+    def pose(self):
+        """The pose being shown or headed for."""
+        return self.target
+
     def duration(self, hold_s=0.0):
         """Seconds for closed -> both buds out (plus a pause)."""
         frames = self._d("closed", "both")
@@ -912,8 +920,9 @@ class TrayPopup(QWidget):
         bottom.addWidget(more)
         v.addLayout(bottom)
         self.setFixedWidth(330)
-        self.hide_timer = QTimer(self, singleShot=True, timeout=self.hide)
+        self.hide_timer = QTimer(self, singleShot=True, timeout=self._auto_hide)
         self.closing = False
+        self.hide_pending = False    # auto-hide came due mid-animation; hide once it finishes
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -950,15 +959,19 @@ class TrayPopup(QWidget):
         self.adjustSize()
 
     # ---- showing / hiding
-    def present(self, case_open=True, auto_hide=True):
-        """Show the popup. With the case open, play lid-open -> pause -> buds-out."""
+    def present(self, case_open=True, auto_hide=True, pose=None):
+        """Show the popup. With the case open, play lid-open -> pause -> buds-out.
+        With pose given, show that pose still (the caller animates from it)."""
         self.closing = False
+        self.hide_pending = False
         extra = 0
         if not self.isVisible():
             self.adjustSize()
             self._place()
             self.show()
-            if case_open:
+            if pose:
+                self.anim.jump(pose)
+            elif case_open:
                 extra = self.owner._start_anim(self.anim)
             else:
                 self.anim.jump("closed")
@@ -973,9 +986,19 @@ class TrayPopup(QWidget):
             self.hide_timer.stop()
             self.anim.play_to("closed")
 
+    def _auto_hide(self):
+        # Never vanish mid-animation (or while the pointer is on it): wait until it's done.
+        if self.anim.busy() or self.underMouse():
+            self.hide_pending = True
+            return
+        self.hide()
+
     def _arrived(self, pose):
         if pose == "closed" and self.closing:
             QTimer.singleShot(600, self._finish_close)
+        elif self.hide_pending and not self.closing and not self.underMouse():
+            self.hide_pending = False
+            self.hide_timer.start(2500)  # let the final pose sit for a moment
 
     def _finish_close(self):
         if self.closing:
@@ -984,11 +1007,13 @@ class TrayPopup(QWidget):
 
     def hideEvent(self, e):
         self.hide_timer.stop()
+        self.hide_pending = False
         self.set_warning("")
         super().hideEvent(e)
 
     def enterEvent(self, e):
         self.hide_timer.stop()
+        self.hide_pending = False
         super().enterEvent(e)
 
     def leaveEvent(self, e):
@@ -1473,6 +1498,7 @@ class MainWindow(QMainWindow):
             if out != self.buds_out:
                 self.buds_out = out
                 if self.case_visible:
+                    self._popup_before_anim()
                     for anim in (self.main_anim, self.popup.anim):
                         anim.set_sides(*out)
         else:
@@ -1499,7 +1525,18 @@ class MainWindow(QMainWindow):
             self.log("Lid closed")
             self._case_closed()
 
+    def _popup_before_anim(self):
+        """Any animation shows in the popup: if it's hidden, bring it up on the pose the
+        animation starts from, so the change plays in front of the user."""
+        if self.cfg["case_open_popup"] and not self.popup.isVisible():
+            self.popup.refresh(self.state, self.my_device(), self.ear)
+            self.popup.present(True, pose=self.main_anim.pose())
+        elif self.popup.isVisible() and not self.popup.closing:
+            self.popup.present(True)     # visible: restart its auto-hide countdown
+
     def _case_closed(self):
+        if self.case_visible and self.main_anim.pose() == "in":
+            self._popup_before_anim()    # only "buds in" animates the lid shut
         self.case_visible = False
         self.buds_out = None
         self.main_anim.play_to("closed")
