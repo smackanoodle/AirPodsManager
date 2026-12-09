@@ -46,6 +46,7 @@ AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "airpods-manager.deskto
 ASSETS = Path(__file__).resolve().parent / "assets"
 # AIRPODS_DEBUG=1 records every raw AAP message here (for reverse-engineering new buds).
 AAP_LOG = Path.home() / ".cache" / "airpods-manager" / "aap.log" if os.environ.get("AIRPODS_DEBUG") else None
+AAP_WAIT = 8           # seconds to wait for AAP ear status after the lid opens before faking it
 CASE_GAP = 12          # seconds without adverts => case closed (buds back in, lid shut)
 
 DEFAULT_CONFIG = {
@@ -107,6 +108,8 @@ class PodState:
     right_charging: bool = False
     case_charging: bool = False
     left_in_ear: bool | None = None
+    left_in_case: bool | None = None
+    right_in_case: bool | None = None
     right_in_ear: bool | None = None
     model: str = ""
     rssi: int = -127
@@ -536,6 +539,7 @@ class AapClient:
         left, right = (primary, secondary) if self.primary_left else (secondary, primary)
         st = PodState(source="AAP-ear")
         st.left_in_ear, st.right_in_ear = left == 0, right == 0
+        st.left_in_case, st.right_in_case = left == 2, right == 2
         self.sig.aap_battery.emit(st)
 
 
@@ -599,33 +603,40 @@ def tray_icon(pct):
 
 # --------------------------------------------------------------------------- case animation + popup
 class CaseAnimation(QLabel):
-    """Plays the rendered case animation between three poses: closed, open, buds out.
+    """Plays the rendered case animation.
 
-    Frames live in assets/case_open/NNNN.png; animation.json says which frame is
-    which pose (the render runs backwards, so playback may go from high to low numbers).
+    Frames live in assets/case_open/NNNN.png; animation.json says which frame is the
+    closed case, the open lid, a bud fully out (split_frame) and the final pose
+    (the render runs backwards, so playback may go from high to low numbers).
+
+    The lid opening and closing play as whole images. Between the open lid and
+    split_frame, the left and right halves of the image play independently. Each
+    half follows its own bud, so one bud can be out while the other is still in.
     """
     arrived = pyqtSignal(str)
-    POSES = ("closed", "open", "out")
 
     def __init__(self, size=200):
         super().__init__()
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.frames = []
-        self.marks = {}
         order = []
         folder = ASSETS / "case_open"
         try:
             meta = json.loads((folder / "animation.json").read_text())
             a, b = meta["closed_frame"], meta["out_frame"]
             order = list(range(a, b - 1, -1)) if a > b else list(range(a, b + 1))
-            self.marks = {"closed": 0, "open": order.index(meta["open_frame"]), "out": len(order) - 1}
+            self.O = order.index(meta["open_frame"])
+            self.S = order.index(meta.get("split_frame", meta["out_frame"]))
+            self.N = len(order) - 1
             dpr = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.primaryScreen() else 1
             crop = meta.get("crop")
+            self.cut = 0.5                 # where the halves meet, as a fraction of the width
             for n in order:
                 pm = QPixmap(str(folder / f"{n:04d}.png"))
                 if pm.isNull():
                     continue
                 if crop:
+                    self.cut = (pm.width() / 2 - crop[0]) / crop[2]   # keep the cut on the render's centre
                     pm = pm.copy(*crop)
                 pm = pm.scaled(int(size * dpr), int(size * dpr), Qt.AspectRatioMode.KeepAspectRatio,
                                Qt.TransformationMode.SmoothTransformation)
@@ -636,66 +647,118 @@ class CaseAnimation(QLabel):
             interval = 33
         if not order or len(self.frames) != len(order):
             self.frames = []       # missing / broken assets: show nothing rather than glitch
+            self.O = self.S = self.N = 0
         self.setVisible(bool(self.frames))
         if self.frames:
             r = self.frames[0].deviceIndependentSize()
             self.setFixedSize(int(r.width()), int(r.height()))
-        self.pos_ = 0
+        self.lp = self.rp = 0          # frame index shown on the left / right half
+        self.tl = self.tr = 0          # target index per half
         self.goal = "closed"
         self.timer = QTimer(self, interval=interval, timeout=self._step)
-        self.hold = QTimer(self, singleShot=True, timeout=lambda: self._go("out"))
+        self.hold = QTimer(self, singleShot=True, timeout=lambda: self.set_sides(True, True, _auto=True))
         self._then_out = False
-        self._show(0)
+        self._render()
 
-    def _show(self, i):
-        if self.frames:
-            self.pos_ = max(0, min(i, len(self.frames) - 1))
-            self.setPixmap(self.frames[self.pos_])
-
+    # ---- public API
     def jump(self, pose):
         self.timer.stop()
         self.hold.stop()
+        self._then_out = False
+        i = {"closed": 0, "open": self.O, "out": self.N}[pose]
+        self.lp = self.rp = self.tl = self.tr = i
         self.goal = pose
-        self._show(self.marks.get(pose, 0))
+        self._render()
+
+    def open_lid(self):
+        """Closed -> open lid (whole image)."""
+        self.jump("closed")
+        self._target(self.O, self.O, "open")
 
     def play_full(self, hold_s):
-        """Closed -> lid open, pause hold_s seconds, -> buds out."""
-        self.jump("closed")
-        self._go("open")
+        """No ear detection: open the lid, pause hold_s seconds, then both buds come out."""
+        self.open_lid()
         self.hold.setInterval(int(hold_s * 1000))
         self._then_out = True
         if not self.frames:
-            self._arrive()
+            self._check_arrived()
+
+    def set_sides(self, left_out, right_out, _auto=False):
+        """Each half follows its bud: in the case -> open lid, out of the case -> pulled out."""
+        if self.goal == "closed" and not _auto:
+            return                      # lid is closing (or closed): ignore
+        if not _auto:
+            self.hold.stop()
+            self._then_out = False
+        if left_out and right_out:
+            self._target(self.N, self.N, "out")
+        else:
+            self._target(self.S if left_out else self.O, self.S if right_out else self.O, "open")
 
     def play_to(self, pose):
         self.hold.stop()
         self._then_out = False
-        self._go(pose)
+        i = {"closed": 0, "open": self.O, "out": self.N}[pose]
+        self._target(i, i, pose)
 
     def duration(self, hold_s=0.0):
         """Seconds a full play takes."""
         return len(self.frames) * self.timer.interval() / 1000 + hold_s
 
-    def _go(self, pose):
-        self.goal = pose
-        if not self.frames or self.pos_ == self.marks[pose]:
-            self.timer.stop()
-            self._arrive()
-        elif not self.timer.isActive():
+    # ---- internals
+    def _target(self, tl, tr, goal):
+        self.tl, self.tr, self.goal = tl, tr, goal
+        if not self._check_arrived() and not self.timer.isActive():
             self.timer.start()
 
-    def _arrive(self):
+    def _check_arrived(self):
+        if self.frames and (self.lp, self.rp) != (self.tl, self.tr):
+            return False
+        self.timer.stop()
         if self.goal == "open" and self._then_out:
             self._then_out = False
             self.hold.start()
         self.arrived.emit(self.goal)
+        return True
 
     def _step(self):
-        target = self.marks[self.goal]
-        self._show(self.pos_ + (1 if target > self.pos_ else -1))
-        if self.pos_ == target:
-            self.timer.stop()
-            self._arrive()
+        sign = lambda d: (d > 0) - (d < 0)
+        if self.lp == self.rp:
+            if self.tl == self.tr:
+                self.lp = self.rp = self.lp + sign(self.tl - self.lp)     # whole image
+            elif self.lp < self.O:
+                self.lp = self.rp = self.lp + 1                         # finish opening the lid first
+            elif self.lp > self.S:
+                self.lp = self.rp = self.lp - 1                         # back into the split range
+            else:
+                self.lp += sign(self.tl - self.lp)
+                self.rp += sign(self.tr - self.rp)
+        else:
+            # Halves differ: only allowed between the open lid and split_frame, where the
+            # centre line of the render doesn't change. Head for the edge of that range.
+            clamp = lambda t: min(max(t, self.O), self.S)
+            self.lp += sign(clamp(self.tl) - self.lp)
+            self.rp += sign(clamp(self.tr) - self.rp)
+        self._render()
+        self._check_arrived()
+
+    def _render(self):
+        if not self.frames:
+            return
+        if self.lp == self.rp:
+            self.setPixmap(self.frames[self.lp])
+            return
+        left, right = self.frames[self.lp], self.frames[self.rp]
+        out = QPixmap(left.size())
+        out.fill(Qt.GlobalColor.transparent)
+        w, h = left.width(), left.height()           # device pixels
+        x = round(w * self.cut)
+        p = QPainter(out)
+        p.drawPixmap(0, 0, left, 0, 0, x, h)
+        p.drawPixmap(x, 0, right, x, 0, w - x, h)
+        p.end()
+        out.setDevicePixelRatio(left.devicePixelRatio())
+        self.setPixmap(out)
 
 
 class BatteryRing(QWidget):
@@ -845,9 +908,7 @@ class TrayPopup(QWidget):
             self._place()
             self.show()
             if case_open:
-                hold = self.owner.cfg["lid_hold"]
-                self.anim.play_full(hold)
-                extra = self.anim.duration(hold)
+                extra = self.owner._start_anim(self.anim)
             else:
                 self.anim.jump("closed")
         if auto_hide and not self.underMouse():
@@ -915,6 +976,7 @@ class MainWindow(QMainWindow):
         self.ear = (None, None)
         self.notified_low = set()
         self.case_visible = False    # adverts are arriving (case open or buds out)
+        self.buds_out = None         # (left out of case, right out of case) from AAP, if known
         self.popup = TrayPopup(self)
 
         tabs = QTabWidget()
@@ -952,7 +1014,7 @@ class MainWindow(QMainWindow):
         v.addWidget(self.main_anim, 0, Qt.AlignmentFlag.AlignHCenter)
         row = QHBoxLayout()
         self.card_l, self.card_r, self.card_c = BatteryCard("Left"), BatteryCard("Right"), BatteryCard("Case")
-        for c in (self.card_l, self.card_r, self.card_c):
+        for c in (self.card_l, self.card_c, self.card_r):
             row.addWidget(c)
         v.addLayout(row)
         self.src_lbl = QLabel("")
@@ -1057,9 +1119,10 @@ class MainWindow(QMainWindow):
         f2.addRow("Popup position:", self.pos_combo)
         self.sp_hold = QDoubleSpinBox(suffix=" s", minimum=0, maximum=30, singleStep=0.5, decimals=1)
         self.sp_hold.setValue(self.cfg["lid_hold"])
-        self.sp_hold.setToolTip("How long the animation pauses on the open lid before the buds come out")
+        self.sp_hold.setToolTip("Only used when the buds don't report whether they're in the case (no AAP):\n"
+                                "how long the animation pauses on the open lid before both buds come out.")
         self.sp_hold.valueChanged.connect(lambda x: self._set_cfg("lid_hold", x))
-        f2.addRow("Pause on open lid:", self.sp_hold)
+        f2.addRow("Pause on open lid (no ear detection):", self.sp_hold)
         self.sp_secs = QSpinBox(suffix=" s", minimum=3, maximum=60)
         self.sp_secs.setValue(self.cfg["popup_seconds"])
         self.sp_secs.valueChanged.connect(lambda x: self._set_cfg("popup_seconds", x))
@@ -1310,8 +1373,24 @@ class MainWindow(QMainWindow):
         if case_opened:
             self._on_case_opened()
 
+    def _start_anim(self, anim):
+        """Open the lid; then each half follows its bud's in-case status from AAP.
+        Without ear detection, fall back to: pause on the open lid, then both buds out.
+        Returns the expected play time in seconds (for the popup's auto-hide)."""
+        if self.buds_out is not None:
+            anim.open_lid()
+            anim.set_sides(*self.buds_out)
+            return anim.duration()
+        mine = self.my_device()
+        expect_aap = bool(mine and mine["paired"] and self.cfg["use_aap"]
+                          and mine["mac"] not in self.aap.unsupported)
+        # AAP needs a few seconds to connect after the lid opens; wait for it before faking it.
+        hold = max(self.cfg["lid_hold"], AAP_WAIT) if expect_aap else self.cfg["lid_hold"]
+        anim.play_full(hold)
+        return anim.duration(hold)
+
     def _on_case_opened(self):
-        self.main_anim.play_full(self.cfg["lid_hold"])
+        self._start_anim(self.main_anim)
         if self.cfg["case_open_popup"]:
             self.popup.refresh(self.state, self.my_device(), self.ear)
             self.popup.present(True)
@@ -1322,6 +1401,8 @@ class MainWindow(QMainWindow):
 
     def on_aap_state(self, s):
         self.aap_live = s == "connected"
+        if not self.aap_live:
+            self.buds_out = None
         self.aap_lbl.setText({"connected": "AAP: connected — noise control and rename go to the buds.",
                               "disconnected": "AAP: not connected"}.get(
             s, f"AAP not supported by these buds ({s.split(': ', 1)[-1]}). Battery comes from "
@@ -1331,6 +1412,12 @@ class MainWindow(QMainWindow):
     def on_aap_battery(self, st: PodState):
         if st.source == "AAP-ear":
             self.ear = (st.left_in_ear, st.right_in_ear)
+            out = (not st.left_in_case, not st.right_in_case)
+            if out != self.buds_out:
+                self.buds_out = out
+                if self.case_visible:
+                    for anim in (self.main_anim, self.popup.anim):
+                        anim.set_sides(*out)
         else:
             if self.state:
                 st.model = self.state.model
@@ -1357,6 +1444,7 @@ class MainWindow(QMainWindow):
 
     def _case_closed(self):
         self.case_visible = False
+        self.buds_out = None
         self.main_anim.play_to("closed")
         self.popup.case_closed()
 

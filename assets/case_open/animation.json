@@ -1,5 +1,5 @@
 {
-  "_comment": "Frame numbers refer to the PNG files. The render runs backwards, so playback goes from closed_frame down to out_frame.",
+  "_comment": "Frame numbers refer to the PNG files. The render runs backwards, so playback goes from closed_frame down to out_frame. Between open_frame and split_frame the left and right halves play separately (one per bud), so split_frame must be a frame where the centre line looks the same as in open_frame.",
   "fps": 30,
   "closed_frame": 90,
   "open_frame": 58,
@@ -10,5 +10,6 @@
     318,
     272
   ],
-  "_crop": "x, y, width, height of the area of the 400x400 frames the animation uses"
+  "_crop": "x, y, width, height of the area of the 400x400 frames the animation uses",
+  "split_frame": 22
 }

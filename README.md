@@ -4,7 +4,7 @@ A Linux tray app for AirPods-compatible earbuds, including Airoha-based "rep" Ai
 
 - **Pairing.** Search, pair, connect, disconnect and forget, through BlueZ. It brings its own pairing agent, so pairing doesn't wait on a desktop prompt.
 - **Battery.** It reads the Apple "proximity pairing" BLE broadcast (manufacturer `0x004C`, type `0x07`), the same way BatteryPods and OpenPods do on Android. Nothing needs to be connected.
-- **Tray popup.** It's a frameless card next to the tray. When you open the case, it plays a rendered case animation: the lid opens, pauses, then the buds come out. Battery rings and a Connect button sit below the animation. Closing the case plays the animation back to closed.
+- **Tray popup.** It's a frameless card next to the tray. When you open the case, it plays a rendered case animation: the lid opens, then each bud comes out of its half of the picture when you take it out of the case. Battery rings and a Connect button sit below the animation. Closing the case plays the animation back to closed.
 
 Settings also cover:
 
@@ -42,7 +42,7 @@ These are recordings from one Airoha rep pair (model ID `0x0220`). The tool that
 - The buds broadcast for about 2 seconds after the lid opens. Once they connect, they stop broadcasting.
 - Closing the lid sends a short `07 0F 00 <model> <address>` message, and the buds disconnect about 5 seconds later.
 - Once connected, they **do speak AAP**. It gives real battery levels in 1% steps for left, right and case, with charging state. It also gives ear status for each bud: in ear, out, or in the case. The ear message lists the *primary* bud first, not the left one. The app works out which side is primary from the order of the battery message, which also lists the primary bud first. While connected, the app shows the AAP levels instead of the broadcast ones.
-- The popup animation still always plays the full sequence rather than following the ear status.
+- The popup animation uses that in-case status. The lid opening plays as a whole image. After that, the left and right halves of the image each follow their own bud: when a bud leaves the case, its half plays the pull-out. If there is no ear status (no AAP), it falls back to a timed sequence: the lid opens, pauses, then both buds come out.
 - They use the same public address for BLE and classic Bluetooth, and they expose the Airoha RACE RFCOMM service (`00000000-0000-0000-0099-aabbccddeeff`).
 
 To record your own buds, run `venv/bin/python tools/capture_states.py` and follow the prompts. The results are saved to `captures/`, which git ignores.
@@ -54,6 +54,7 @@ The frames are in `assets/case_open/NNNN.png` (RGBA). `animation.json` sets:
 - which frames are the closed, lid-open and buds-out poses (playback can run from high to low frame numbers)
 - the frame rate
 - an optional crop
+- `split_frame`: the last frame where the left and right halves can play separately. The centre line of the render has to look the same there as in the open-lid frame, or the cut will show.
 
 To swap in your own render, replace the PNGs and edit the JSON.
 
