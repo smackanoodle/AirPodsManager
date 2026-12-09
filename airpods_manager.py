@@ -425,7 +425,7 @@ class AapClient:
         self.mac = None
         self.stop = threading.Event()
         self.thread = None
-        self.unsupported = set()   # MACs that refused AAP this session
+        self.unsupported = set()   # MACs that refused AAP on this connection
         self.known_good = set()    # MACs that have spoken AAP before: always retry these
         self.fails = {}            # MAC -> failed attempts in a row
         self.retry_at = 0.0
@@ -528,10 +528,16 @@ class AapClient:
             if self.mac not in self.unsupported:
                 self.sig.aap_state.emit("disconnected")
 
+    def forget_failures(self, mac):
+        """Called on disconnect: the write-off only lasts for one connection."""
+        self.unsupported.discard(mac)
+        self.fails.pop(mac, None)
+        self.retry_at = 0.0
+
     def _failed(self, reason):
         """A connect attempt failed. Buds that just woke up often refuse the first try, so
-        retry; only write a MAC off after several failures, and never one that has
-        answered before."""
+        retry; only write a MAC off after 3 failures on one connection, and never one
+        that has answered before."""
         n = self.fails[self.mac] = self.fails.get(self.mac, 0) + 1
         self.retry_at = time.monotonic() + 3
         if self.mac not in self.known_good and n >= 3:
@@ -1441,6 +1447,9 @@ class MainWindow(QMainWindow):
             if mine["connected"] != was:
                 self._was_connected = mine["connected"]
                 self._refresh_profiles()
+                if not mine["connected"]:
+                    # Every connection gets a fresh 3 tries at AAP.
+                    self.aap.forget_failures(mine["mac"])
                 if was is not None:
                     # Reps stop advertising once connected, so the connection itself is the
                     # "lid open" signal, and a disconnect follows the lid closing.
