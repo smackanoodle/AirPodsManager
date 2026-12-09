@@ -45,6 +45,9 @@ CONFIG_DIR = Path.home() / ".config" / "airpods-manager"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "airpods-manager.desktop"
 ASSETS = Path(__file__).resolve().parent / "assets"
+# Last battery levels the buds reported over AAP. The broadcast levels on rep buds are often
+# stuck at bogus values, so these are preferred, including across restarts.
+LEVELS_FILE = Path.home() / ".cache" / "airpods-manager" / "levels.json"
 # AIRPODS_DEBUG=1 records every raw AAP message here (for reverse-engineering new buds).
 AAP_LOG = Path.home() / ".cache" / "airpods-manager" / "aap.log" if os.environ.get("AIRPODS_DEBUG") else None
 AAP_WAIT = 8           # seconds to wait for AAP ear status after the lid opens before faking it
@@ -433,7 +436,9 @@ class AapClient:
         # In-case state per bud. Rep buds never send ear value 2 ("in case"); instead the
         # battery message marks a bud in the case as charging (01) or not connected (04),
         # and a bud out of the case as discharging (02).
-        self.in_case = {"left": None, "right": None}
+        # Until the buds say otherwise, assume both are in the case: the case was just
+        # opened with them inside, which is how a connection usually starts.
+        self.in_case = {"left": True, "right": True}
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
@@ -553,13 +558,13 @@ class AapClient:
     def _emit_ear(self, primary, secondary):
         left, right = (primary, secondary) if self.primary_left else (secondary, primary)
         st = PodState(source="AAP-ear")
-        st.left_in_ear, st.right_in_ear = left == 0, right == 0
-        # The battery status is the reliable in-case signal (the ear sensor can read "in ear"
-        # while a bud sits in the case). Fall back to ear value 2, which real AirPods send.
-        st.left_in_case = self.in_case["left"] if self.in_case["left"] is not None else left == 2
-        st.right_in_case = self.in_case["right"] if self.in_case["right"] is not None else right == 2
-        if self.in_case["left"] is None and self.in_case["right"] is None and 2 not in (left, right):
-            return                       # no in-case info yet: don't guess
+        # The battery status is the reliable in-case signal; the ear sensor can read "in ear"
+        # while a bud sits in the case. Ear value 2 is what real AirPods send for "in case".
+        st.left_in_case = bool(self.in_case["left"]) or left == 2
+        st.right_in_case = bool(self.in_case["right"]) or right == 2
+        # A bud in the case (charging) can't be in an ear, whatever its sensor says.
+        st.left_in_ear = left == 0 and not st.left_in_case
+        st.right_in_ear = right == 0 and not st.right_in_case
         self.sig.aap_battery.emit(st)
 
 
@@ -1050,6 +1055,9 @@ class MainWindow(QMainWindow):
         self.last_advert = 0.0
         self.aap_live = False
         self.ear = (None, None)
+        self.known = self._load_levels()     # side -> last AAP level
+        # Fresh start: assume the buds are charging in the case until they report.
+        self.known_chg = {"left": True, "right": True, "case": None}
         self.notified_low = set()
         self.case_visible = False    # adverts are arriving (case open or buds out)
         self.buds_out = None         # (left out of case, right out of case) from AAP, if known
@@ -1444,6 +1452,7 @@ class MainWindow(QMainWindow):
             # AAP gives finer levels; keep it, but take the model name from the advert.
             self.state.model = st.model
         else:
+            self._apply_known(st)
             self.state = st
         self._render()
         if case_opened:
@@ -1504,12 +1513,43 @@ class MainWindow(QMainWindow):
         else:
             if self.state:
                 st.model = self.state.model
-                # A pod in the case may be missing from the AAP packet; keep the advert value.
-                for side in ("left", "right", "case"):
-                    if getattr(st, side) is None:
-                        setattr(st, side, getattr(self.state, side))
+            changed = False
+            for side in ("left", "right", "case"):
+                level = getattr(st, side)
+                if level is not None:
+                    changed |= self.known.get(side) != level
+                    self.known[side] = level
+                    self.known_chg[side] = getattr(st, side + "_charging")
+            # A part AAP lists as "not connected" (a bud in the case) has no level: use the
+            # last real AAP level for it, never the (often stuck) broadcast value.
+            self._apply_known(st)
+            if changed:
+                self._save_levels()
             self.state = st
         self._render()
+
+    def _apply_known(self, st: PodState):
+        for side in ("left", "right", "case"):
+            if self.known.get(side) is not None and (st.source != "AAP" or getattr(st, side) is None):
+                setattr(st, side, self.known[side])
+                if self.known_chg.get(side) is not None:
+                    setattr(st, side + "_charging", self.known_chg[side])
+
+    def _load_levels(self):
+        try:
+            d = json.loads(LEVELS_FILE.read_text())
+            if d.get("mac") == self.cfg["device_mac"].upper():
+                return {k: d[k] for k in ("left", "right", "case") if isinstance(d.get(k), int)}
+        except (OSError, ValueError, AttributeError):
+            pass
+        return {}
+
+    def _save_levels(self):
+        try:
+            LEVELS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            LEVELS_FILE.write_text(json.dumps({"mac": self.cfg["device_mac"].upper(), **self.known}))
+        except OSError:
+            pass
 
     def on_aap_noise(self, mode):
         i = self.noise.findData(mode)
