@@ -727,8 +727,11 @@ class TrayPopup(QWidget):
     """Frameless, always-on-top card shown next to the tray (like the iPhone pop-up)."""
 
     def __init__(self, owner):
+        # Bypass the window manager (like a tooltip / notification bubble): KWin then never
+        # lists it in the taskbar or flags the app as "demanding attention" when it appears.
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus
+                         | Qt.WindowType.X11BypassWindowManagerHint)
         self.owner = owner
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
