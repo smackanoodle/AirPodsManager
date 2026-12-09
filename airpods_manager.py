@@ -18,6 +18,7 @@ Usage:  airpods_manager.py              normal
 """
 import argparse
 import asyncio
+import functools
 import json
 import os
 import random
@@ -602,163 +603,194 @@ def tray_icon(pct):
 
 
 # --------------------------------------------------------------------------- case animation + popup
+@functools.lru_cache(maxsize=160)
+def _frame(path: str, crop: tuple | None, size: int, dpr: float) -> QPixmap:
+    """Load, crop and scale one animation frame (shared between widgets, bounded memory)."""
+    pm = QPixmap(path)
+    if pm.isNull():
+        return pm
+    if crop:
+        pm = pm.copy(*crop)
+    pm = pm.scaled(int(size * dpr), int(size * dpr), Qt.AspectRatioMode.KeepAspectRatio,
+                   Qt.TransformationMode.SmoothTransformation)
+    pm.setDevicePixelRatio(dpr)
+    return pm
+
+
 class CaseAnimation(QLabel):
-    """Plays the rendered case animation.
+    """Plays the rendered case animation as a set of poses joined by clips.
 
-    Frames live in assets/case_open/NNNN.png; animation.json says which frame is the
-    closed case, the open lid, a bud fully out (split_frame) and the final pose
-    (the render runs backwards, so playback may go from high to low numbers).
-
-    The lid opening and closing play as whole images. Between the open lid and
-    split_frame, the left and right halves of the image play independently. Each
-    half follows its own bud, so one bud can be out while the other is still in.
+    assets/animation.json lists clips; each joins pose "a" to pose "b". Poses:
+    closed (lid shut, buds in), in (lid open, buds in), left / right (only that bud
+    out) and both. To reach a target pose the widget plays the shortest chain of
+    clips, forwards or backwards, and turns around mid-clip if the target changes.
     """
     arrived = pyqtSignal(str)
+    ALIASES = {"open": "in", "out": "both"}
 
     def __init__(self, size=200):
         super().__init__()
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.frames = []
-        order = []
-        folder = ASSETS / "case_open"
+        self.size_ = size
+        self.dpr = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.primaryScreen() else 1
+        self.clips = {}                 # name -> (a, b, [paths in a->b order])
+        interval, self.crop = 33, None
         try:
-            meta = json.loads((folder / "animation.json").read_text())
-            a, b = meta["closed_frame"], meta["out_frame"]
-            order = list(range(a, b - 1, -1)) if a > b else list(range(a, b + 1))
-            self.O = order.index(meta["open_frame"])
-            self.S = order.index(meta.get("split_frame", meta["out_frame"]))
-            self.N = len(order) - 1
-            dpr = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.primaryScreen() else 1
-            crop = meta.get("crop")
-            self.cut = 0.5                 # where the halves meet, as a fraction of the width
-            for n in order:
-                pm = QPixmap(str(folder / f"{n:04d}.png"))
-                if pm.isNull():
-                    continue
-                if crop:
-                    self.cut = (pm.width() / 2 - crop[0]) / crop[2]   # keep the cut on the render's centre
-                    pm = pm.copy(*crop)
-                pm = pm.scaled(int(size * dpr), int(size * dpr), Qt.AspectRatioMode.KeepAspectRatio,
-                               Qt.TransformationMode.SmoothTransformation)
-                pm.setDevicePixelRatio(dpr)
-                self.frames.append(pm)
+            meta = json.loads((ASSETS / "animation.json").read_text())
             interval = int(1000 / meta.get("fps", 30))
-        except (OSError, ValueError, KeyError):
-            interval = 33
-        if not order or len(self.frames) != len(order):
-            self.frames = []       # missing / broken assets: show nothing rather than glitch
-            self.O = self.S = self.N = 0
-        self.setVisible(bool(self.frames))
-        if self.frames:
-            r = self.frames[0].deviceIndependentSize()
+            self.crop = tuple(meta["crop"]) if meta.get("crop") else None
+            for name, c in meta["clips"].items():
+                step = -1 if c["from"] > c["to"] else 1
+                paths = [str(ASSETS / c["dir"] / f"{n:04d}.png") for n in range(c["from"], c["to"] + step, step)]
+                if all(os.path.exists(x) for x in paths):
+                    self.clips[name] = (c["a"], c["b"], paths)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.clips = {}
+        self._distances()
+        self.setVisible(bool(self.clips))
+        if self.clips:
+            r = self._pix(next(iter(self.clips.values()))[2][0]).deviceIndependentSize()
             self.setFixedSize(int(r.width()), int(r.height()))
-        self.lp = self.rp = 0          # frame index shown on the left / right half
-        self.tl = self.tr = 0          # target index per half
-        self.goal = "closed"
+        start = next((n for n, (a, b, _p) in self.clips.items() if a == "closed"), None)
+        self.clip, self.idx = start, 0  # current clip and frame index within it
+        self.target = "closed"
+        self.goal = "closed"            # name reported by arrived()
         self.timer = QTimer(self, interval=interval, timeout=self._step)
         self.hold = QTimer(self, singleShot=True, timeout=lambda: self.set_sides(True, True, _auto=True))
         self._then_out = False
+        self._dir = 1
         self._render()
+
+    # ---- graph helpers
+    def _distances(self):
+        nodes = {x for a, b, _p in self.clips.values() for x in (a, b)}
+        inf = float("inf")
+        self.dist = {u: {v: (0 if u == v else inf) for v in nodes} for u in nodes}
+        for a, b, paths in self.clips.values():
+            w = len(paths) - 1
+            self.dist[a][b] = min(self.dist[a][b], w)
+            self.dist[b][a] = min(self.dist[b][a], w)
+        for k in nodes:
+            for u in nodes:
+                for v in nodes:
+                    if self.dist[u][k] + self.dist[k][v] < self.dist[u][v]:
+                        self.dist[u][v] = self.dist[u][k] + self.dist[k][v]
+
+    def _d(self, u, v):
+        return self.dist.get(u, {}).get(v, float("inf"))
+
+    def node(self):
+        """The pose we're exactly at, or None when between poses."""
+        if not self.clip:
+            return None
+        a, b, paths = self.clips[self.clip]
+        return a if self.idx == 0 else b if self.idx == len(paths) - 1 else None
+
+    def _pix(self, path):
+        return _frame(path, self.crop, self.size_, self.dpr)
 
     # ---- public API
     def jump(self, pose):
+        pose = self.ALIASES.get(pose, pose)
         self.timer.stop()
         self.hold.stop()
         self._then_out = False
-        i = {"closed": 0, "open": self.O, "out": self.N}[pose]
-        self.lp = self.rp = self.tl = self.tr = i
-        self.goal = pose
+        for name, (a, b, paths) in self.clips.items():
+            if pose in (a, b):
+                self.clip, self.idx = name, (0 if pose == a else len(paths) - 1)
+                break
+        self.target = self.goal = pose
         self._render()
 
     def open_lid(self):
-        """Closed -> open lid (whole image)."""
         self.jump("closed")
-        self._target(self.O, self.O, "open")
+        self._go("in", "open")
 
     def play_full(self, hold_s):
         """No ear detection: open the lid, pause hold_s seconds, then both buds come out."""
         self.open_lid()
         self.hold.setInterval(int(hold_s * 1000))
         self._then_out = True
-        if not self.frames:
-            self._check_arrived()
 
     def set_sides(self, left_out, right_out, _auto=False):
-        """Each half follows its bud: in the case -> open lid, out of the case -> pulled out."""
+        """Show the pose for which buds are out of the case."""
         if self.goal == "closed" and not _auto:
             return                      # lid is closing (or closed): ignore
         if not _auto:
             self.hold.stop()
             self._then_out = False
-        if left_out and right_out:
-            self._target(self.N, self.N, "out")
-        else:
-            self._target(self.S if left_out else self.O, self.S if right_out else self.O, "open")
+        pose = {(False, False): "in", (True, False): "left", (False, True): "right", (True, True): "both"}
+        self._go(pose[(bool(left_out), bool(right_out))], "open")
 
     def play_to(self, pose):
+        """Used for 'closed' when the lid shuts. Out-of-case poses already show a closed lid,
+        so only the buds-in pose animates back to closed."""
+        pose = self.ALIASES.get(pose, pose)
         self.hold.stop()
         self._then_out = False
-        i = {"closed": 0, "open": self.O, "out": self.N}[pose]
-        self._target(i, i, pose)
+        if pose == "closed" and self.target in ("left", "right", "both"):
+            self._go(self.target, "closed")
+        else:
+            self._go(pose, pose)
 
     def duration(self, hold_s=0.0):
-        """Seconds a full play takes."""
-        return len(self.frames) * self.timer.interval() / 1000 + hold_s
+        """Seconds for closed -> both buds out (plus a pause)."""
+        frames = self._d("closed", "both")
+        return (0 if frames == float("inf") else frames) * self.timer.interval() / 1000 + hold_s
 
     # ---- internals
-    def _target(self, tl, tr, goal):
-        self.tl, self.tr, self.goal = tl, tr, goal
+    def _go(self, pose, goal):
+        self.target, self.goal = pose, goal
         if not self._check_arrived() and not self.timer.isActive():
             self.timer.start()
 
     def _check_arrived(self):
-        if self.frames and (self.lp, self.rp) != (self.tl, self.tr):
+        if self.clips and self.node() != self.target and self._reachable():
             return False
         self.timer.stop()
-        if self.goal == "open" and self._then_out:
+        if self.target == "in" and self._then_out:
             self._then_out = False
             self.hold.start()
         self.arrived.emit(self.goal)
         return True
 
+    def _reachable(self):
+        a, b, _p = self.clips[self.clip]
+        return min(self._d(a, self.target), self._d(b, self.target)) < float("inf")
+
     def _step(self):
-        sign = lambda d: (d > 0) - (d < 0)
-        if self.lp == self.rp:
-            if self.tl == self.tr:
-                self.lp = self.rp = self.lp + sign(self.tl - self.lp)     # whole image
-            elif self.lp < self.O:
-                self.lp = self.rp = self.lp + 1                         # finish opening the lid first
-            elif self.lp > self.S:
-                self.lp = self.rp = self.lp - 1                         # back into the split range
-            else:
-                self.lp += sign(self.tl - self.lp)
-                self.rp += sign(self.tr - self.rp)
+        a, b, paths = self.clips[self.clip]
+        last = len(paths) - 1
+        here = self.node()
+        if here is not None and here != self.target:
+            # At a pose: take the first clip of the shortest route to the target.
+            best = None
+            for name, (ca, cb, cp) in self.clips.items():
+                if here not in (ca, cb):
+                    continue
+                other = cb if here == ca else ca
+                cost = len(cp) - 1 + self._d(other, self.target)
+                if best is None or cost < best[0]:
+                    best = (cost, name, 0 if here == ca else len(cp) - 1)
+            if best:
+                self.clip, self.idx = best[1], best[2]
+                a, b, paths = self.clips[self.clip]
+                last = len(paths) - 1
+            self._dir = 1 if self.idx == 0 else -1          # leave the pose along that clip
         else:
-            # Halves differ: only allowed between the open lid and split_frame, where the
-            # centre line of the render doesn't change. Head for the edge of that range.
-            clamp = lambda t: min(max(t, self.O), self.S)
-            self.lp += sign(clamp(self.tl) - self.lp)
-            self.rp += sign(clamp(self.tr) - self.rp)
+            # Between poses: head for whichever end of this clip is closer to the target
+            # (ties keep the current direction).
+            via_a = self.idx + self._d(a, self.target)
+            via_b = (last - self.idx) + self._d(b, self.target)
+            if via_a != via_b:
+                self._dir = -1 if via_a < via_b else 1
+        self.idx = max(0, min(self.idx + self._dir, last))
         self._render()
         self._check_arrived()
 
     def _render(self):
-        if not self.frames:
-            return
-        if self.lp == self.rp:
-            self.setPixmap(self.frames[self.lp])
-            return
-        left, right = self.frames[self.lp], self.frames[self.rp]
-        out = QPixmap(left.size())
-        out.fill(Qt.GlobalColor.transparent)
-        w, h = left.width(), left.height()           # device pixels
-        x = round(w * self.cut)
-        p = QPainter(out)
-        p.drawPixmap(0, 0, left, 0, 0, x, h)
-        p.drawPixmap(x, 0, right, x, 0, w - x, h)
-        p.end()
-        out.setDevicePixelRatio(left.devicePixelRatio())
-        self.setPixmap(out)
+        if self.clip:
+            self.setPixmap(self._pix(self.clips[self.clip][2][self.idx]))
 
 
 class BatteryRing(QWidget):
@@ -1509,7 +1541,9 @@ class MainWindow(QMainWindow):
             self.popup.set_warning(("Battery low: " + ", ".join(lows)) if lows else "")
 
     def closeEvent(self, e):
-        if self.tray.isVisible():
+        # Closing the window yourself (spontaneous) hides it to the tray. When the app is
+        # quitting, Qt closes every window first and any refusal cancels the quit, so accept.
+        if e.spontaneous() and self.tray.isVisible():
             self.hide()
             e.ignore()
         else:

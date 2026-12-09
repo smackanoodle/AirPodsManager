@@ -1,0 +1,41 @@
+{
+  "_comment": "The case animation is a set of poses joined by rendered clips. The app plays whichever clips lead to the current state (forwards or backwards). Frame numbers refer to the PNGs in each clip's folder; 'from' is the frame at pose 'a', 'to' the frame at pose 'b'. Poses: closed (lid shut, buds in), in (lid open, buds in), left / right (only that bud out), both (both buds out).",
+  "fps": 30,
+  "crop": [
+    46,
+    24,
+    318,
+    272
+  ],
+  "_crop": "x, y, width, height of the area of the 400x400 frames the animation uses",
+  "clips": {
+    "lid": {
+      "dir": "case_open",
+      "from": 90,
+      "to": 64,
+      "a": "closed",
+      "b": "in"
+    },
+    "both": {
+      "dir": "case_open",
+      "from": 64,
+      "to": 1,
+      "a": "in",
+      "b": "both"
+    },
+    "left": {
+      "dir": "left_out",
+      "from": 64,
+      "to": 1,
+      "a": "in",
+      "b": "left"
+    },
+    "right": {
+      "dir": "right_out",
+      "from": 64,
+      "to": 1,
+      "a": "in",
+      "b": "right"
+    }
+  }
+}
