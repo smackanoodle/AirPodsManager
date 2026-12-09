@@ -44,6 +44,8 @@ CONFIG_DIR = Path.home() / ".config" / "airpods-manager"
 CONFIG_FILE = CONFIG_DIR / "config.json"
 AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "airpods-manager.desktop"
 ASSETS = Path(__file__).resolve().parent / "assets"
+# AIRPODS_DEBUG=1 records every raw AAP message here (for reverse-engineering new buds).
+AAP_LOG = Path.home() / ".cache" / "airpods-manager" / "aap.log" if os.environ.get("AIRPODS_DEBUG") else None
 CASE_GAP = 12          # seconds without adverts => case closed (buds back in, lid shut)
 
 DEFAULT_CONFIG = {
@@ -415,6 +417,10 @@ class AapClient:
         self.stop = threading.Event()
         self.thread = None
         self.unsupported = set()   # MACs that refused AAP this session
+        # The ear message lists primary, secondary - not left, right. The battery message
+        # lists the primary bud first, so its order tells us which side is primary.
+        self.primary_left = False
+        self.last_ear = None
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
@@ -478,6 +484,10 @@ class AapClient:
                 if not pkt:
                     break
                 got_any = True
+                if AAP_LOG:
+                    AAP_LOG.parent.mkdir(parents=True, exist_ok=True)
+                    with AAP_LOG.open("a") as f:
+                        f.write(f"{time.strftime('%H:%M:%S')} {pkt.hex(' ')}\n")
                 self._parse(pkt)
         except OSError as e:
             self.sig.log.emit(f"AAP link closed: {e}")
@@ -497,6 +507,11 @@ class AapClient:
         if op == 0x04:                       # battery
             st = PodState(source="AAP")
             count, i = p[6], 7
+            pods = [p[j] for j in range(7, min(len(p), 7 + 5 * count), 5) if p[j] in (0x02, 0x04)]
+            if pods and (pods[0] == 0x04) != self.primary_left:
+                self.primary_left = pods[0] == 0x04
+                if self.last_ear:
+                    self._emit_ear(*self.last_ear)
             for _ in range(count):
                 if i + 3 >= len(p):
                     break
@@ -512,11 +527,16 @@ class AapClient:
                     st.case, st.case_charging = (level if ok else None), charging
             self.sig.aap_battery.emit(st)
         elif op == 0x06 and len(p) >= 8:     # ear detection: 0 in ear, 1 out, 2 in case
-            st = PodState(source="AAP-ear")
-            st.left_in_ear, st.right_in_ear = p[6] == 0, p[7] == 0
-            self.sig.aap_battery.emit(st)
+            self.last_ear = (p[6], p[7])
+            self._emit_ear(p[6], p[7])
         elif op == 0x09 and p[6] == 0x0D and len(p) >= 8:
             self.sig.aap_noise.emit(p[7])
+
+    def _emit_ear(self, primary, secondary):
+        left, right = (primary, secondary) if self.primary_left else (secondary, primary)
+        st = PodState(source="AAP-ear")
+        st.left_in_ear, st.right_in_ear = left == 0, right == 0
+        self.sig.aap_battery.emit(st)
 
 
 # --------------------------------------------------------------------------- GUI widgets
