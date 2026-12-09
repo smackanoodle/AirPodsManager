@@ -38,7 +38,7 @@ On KDE Wayland the launcher runs the app through XWayland (`QT_QPA_PLATFORM=xcb`
 
 These are recordings from one Airoha rep pair (model ID `0x0220`). The tool that made them is `tools/capture_states.py`.
 
-- The battery, status and charging bytes in the broadcast are **fixed**. They read L 30%, R 60%, case 30%, charging, whatever the real state is. Only the trailing 16 bytes change.
+- The battery, status and charging bytes in the broadcast can **get stuck**. During testing they read L 30%, R 60%, case 30%, charging for about 3 hours, through taking the buds out, wearing them and charging them. Only the trailing 16 bytes changed. This is a known quirk of off-brand buds: BatteryPods, MaterialPods and similar apps show the same stuck reading, and it usually sorts itself out later. The app reads the levels from every broadcast, so it shows the real numbers once they come back.
 - The buds broadcast for about 2 seconds after the lid opens. Once they connect, they stop broadcasting.
 - Closing the lid sends a short `07 0F 00 <model> <address>` message, and the buds disconnect about 5 seconds later.
 - In-case and in-ear state aren't reported anywhere, so the animation always plays the full sequence.
