@@ -19,13 +19,14 @@ If the buds speak Apple's AAP protocol (L2CAP PSM `0x1001`), the app also uses i
 
 ## Install
 
-You need Python 3.10+, PyQt6 from your distro, BlueZ, and PipeWire or PulseAudio (`pactl`).
+You need Python 3.10+, BlueZ, and PipeWire or PulseAudio (`pactl`, for the audio profile switch).
 
 ```sh
-sudo dnf install python3-pyqt6        # Debian/Ubuntu: sudo apt install python3-pyqt6
 git clone https://github.com/smackanoodle/AirPodsManager.git
 cd AirPodsManager && ./install.sh
 ```
+
+The installer uses your distro's PyQt6 if it has one (`python3-pyqt6` on Fedora, Debian and Ubuntu). Otherwise, on Arch for example, it installs PyQt6 into the app's own folder with pip, so no root is needed. It also warns you if your Python lacks Bluetooth socket support (needed for AAP) or `pactl` is missing.
 
 Then start **AirPods Manager** from the app menu, or run `./airpods-manager`. Options:
 
