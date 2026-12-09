@@ -423,6 +423,11 @@ class AapClient:
         self.unsupported = set()   # MACs that refused AAP this session
         # The ear message lists primary, secondary - not left, right. The battery message
         # lists the primary bud first, so its order tells us which side is primary.
+        self._reset_session()
+
+    def _reset_session(self):
+        """Forget everything learned from the last connection. Called when a link opens and
+        when it drops, so stale ear/in-case values never carry into the next session."""
         self.primary_left = False
         self.last_ear = None
         # In-case state per bud. Rep buds never send ear value 2 ("in case"); instead the
@@ -464,6 +469,7 @@ class AapClient:
         self.send(bytes([0x04, 0, 0x04, 0, 0x1A, 0, 0x01, len(n), 0]) + n)
 
     def _run(self):
+        self._reset_session()
         try:
             s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
             s.settimeout(6)
@@ -505,6 +511,7 @@ class AapClient:
                 s.close()
             except OSError:
                 pass
+            self._reset_session()
             if self.mac not in self.unsupported:
                 self.sig.aap_state.emit("disconnected")
 
@@ -1449,7 +1456,10 @@ class MainWindow(QMainWindow):
     def on_aap_state(self, s):
         self.aap_live = s == "connected"
         if not self.aap_live:
+            # The buds' ear and in-case values are only valid while the link is up.
             self.buds_out = None
+            self.ear = (None, None)
+            self._render()
         self.aap_lbl.setText({"connected": "AAP: connected — noise control and rename go to the buds.",
                               "disconnected": "AAP: not connected"}.get(
             s, f"AAP not supported by these buds ({s.split(': ', 1)[-1]}). Battery comes from "
