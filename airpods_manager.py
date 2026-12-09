@@ -547,9 +547,10 @@ class AapClient:
         left, right = (primary, secondary) if self.primary_left else (secondary, primary)
         st = PodState(source="AAP-ear")
         st.left_in_ear, st.right_in_ear = left == 0, right == 0
-        # Ear value 2 means "in case" on real AirPods; otherwise use the battery status.
-        st.left_in_case = left == 2 or (left != 0 and bool(self.in_case["left"]))
-        st.right_in_case = right == 2 or (right != 0 and bool(self.in_case["right"]))
+        # The battery status is the reliable in-case signal (the ear sensor can read "in ear"
+        # while a bud sits in the case). Fall back to ear value 2, which real AirPods send.
+        st.left_in_case = self.in_case["left"] if self.in_case["left"] is not None else left == 2
+        st.right_in_case = self.in_case["right"] if self.in_case["right"] is not None else right == 2
         if self.in_case["left"] is None and self.in_case["right"] is None and 2 not in (left, right):
             return                       # no in-case info yet: don't guess
         self.sig.aap_battery.emit(st)
