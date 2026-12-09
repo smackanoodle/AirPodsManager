@@ -1,0 +1,5 @@
+#!/bin/sh
+DIR="$(dirname "$(readlink -f "$0")")"
+# KDE Wayland ignores window positions; XWayland lets the popup sit by the tray.
+[ "$XDG_SESSION_TYPE" = wayland ] && export QT_QPA_PLATFORM=xcb
+exec "$DIR/venv/bin/python" "$DIR/airpods_manager.py" "$@"

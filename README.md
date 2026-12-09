@@ -1,0 +1,68 @@
+# AirPods Manager
+
+A Linux tray app for AirPods-compatible earbuds, including Airoha-based "rep" AirPods. It does three things:
+
+- **Pairing.** Search, pair, connect, disconnect and forget, through BlueZ. It brings its own pairing agent, so pairing doesn't wait on a desktop prompt.
+- **Battery.** It reads the Apple "proximity pairing" BLE broadcast (manufacturer `0x004C`, type `0x07`), the same way BatteryPods and OpenPods do on Android. Nothing needs to be connected.
+- **Tray popup.** It's a frameless card next to the tray. When you open the case, it plays a rendered case animation: the lid opens, pauses, then the buds come out. Battery rings and a Connect button sit below the animation. Closing the case plays the animation back to closed.
+
+Settings also cover:
+
+- the audio profile (A2DP or headset, through PipeWire/PulseAudio)
+- auto-connect when the case opens
+- the low-battery warning level
+- where the popup appears and how long it stays
+- how long the animation pauses on the open lid
+- start on login
+
+If the buds speak Apple's AAP protocol (L2CAP PSM `0x1001`), the app also uses it for noise control, renaming the buds, 1% battery steps and ear detection. The Device tab has a read-only Airoha RACE probe that asks the chip for its firmware version.
+
+## Install
+
+You need Python 3.10+, PyQt6 from your distro, BlueZ, and PipeWire or PulseAudio (`pactl`).
+
+```sh
+sudo dnf install python3-pyqt6        # Debian/Ubuntu: sudo apt install python3-pyqt6
+git clone https://github.com/smackanoodle/AirPodsManager.git
+cd AirPodsManager && ./install.sh
+```
+
+Then start **AirPods Manager** from the app menu, or run `./airpods-manager`. Options:
+
+- `--minimized` starts the app in the tray.
+- `--simulate` uses fake data, for working on the UI.
+
+On KDE Wayland the launcher runs the app through XWayland (`QT_QPA_PLATFORM=xcb`), because Wayland doesn't let apps place their own windows and the popup needs to sit by the tray.
+
+## What rep AirPods actually report
+
+These are recordings from one Airoha rep pair (model ID `0x0220`). The tool that made them is `tools/capture_states.py`.
+
+- The battery, status and charging bytes in the broadcast are **fixed**. They read L 30%, R 60%, case 30%, charging, whatever the real state is. Only the trailing 16 bytes change.
+- The buds broadcast for about 2 seconds after the lid opens. Once they connect, they stop broadcasting.
+- Closing the lid sends a short `07 0F 00 <model> <address>` message, and the buds disconnect about 5 seconds later.
+- In-case and in-ear state aren't reported anywhere, so the animation always plays the full sequence.
+- They use the same public address for BLE and classic Bluetooth, and they expose the Airoha RACE RFCOMM service (`00000000-0000-0000-0099-aabbccddeeff`).
+
+To record your own buds, run `venv/bin/python tools/capture_states.py` and follow the prompts. The results are saved to `captures/`, which git ignores.
+
+## Customising the animation
+
+The frames are in `assets/case_open/NNNN.png` (RGBA). `animation.json` sets:
+
+- which frames are the closed, lid-open and buds-out poses (playback can run from high to low frame numbers)
+- the frame rate
+- an optional crop
+
+To swap in your own render, replace the PNGs and edit the JSON.
+
+## Credits
+
+- Code: written by **Claude** (Anthropic's AI model, via Claude Code), directed and tested by [smackanoodle](https://github.com/smackanoodle).
+- Case animation: animated and rendered in Blender by smackanoodle, using a freely shared third-party AirPods (2nd gen) 3D model.
+- Protocol references:
+  - Airoha RACE framing and UUIDs from [race-toolkit](https://github.com/auracast-research/race-toolkit) (ERNW / auracast-research).
+  - AAP from [LibrePods](https://github.com/kavishdevar/librepods).
+  - Proximity-pairing layout from OpenPods / MaterialPods / AirPodsDesktop.
+
+Not affiliated with Apple or Airoha. AirPods is a trademark of Apple Inc.

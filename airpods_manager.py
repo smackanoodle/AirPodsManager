@@ -1,0 +1,1424 @@
+#!/usr/bin/env python3
+"""AirPods Manager - pairing, settings and battery for AirPods-compatible earbuds
+(including Airoha-based "rep" AirPods) on Linux.
+
+Battery works like BatteryPods / OpenPods on Android: the case and buds broadcast
+Apple "proximity pairing" BLE adverts (manufacturer 0x004C, type 0x07) carrying
+left / right / case levels in 10 % steps. No connection is needed for that.
+
+If the buds also speak Apple's AAP protocol (L2CAP PSM 0x1001), the app uses it
+for 1 % battery, ear detection, noise-control and rename. Many reps refuse AAP;
+the Settings tab then shows which features are unavailable.
+
+Airoha RACE is only used read-only (SDK version query) from the Device tab.
+
+Usage:  airpods_manager.py              normal
+        airpods_manager.py --simulate   fake adverts, for testing the UI
+        airpods_manager.py --minimized  start in the tray
+"""
+import argparse
+import asyncio
+import json
+import os
+import random
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PyQt6.QtCore import QObject, QPoint, QRectF, QSize, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QGuiApplication, QIcon, QPainter,
+                         QPen, QPixmap)
+from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
+                             QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+                             QListWidget, QListWidgetItem, QMainWindow, QMenu,
+                             QMessageBox, QProgressBar, QPushButton, QSpinBox,
+                             QSystemTrayIcon, QTabWidget, QTextEdit, QVBoxLayout,
+                             QWidget)
+
+APP_NAME = "AirPods Manager"
+CONFIG_DIR = Path.home() / ".config" / "airpods-manager"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+AUTOSTART_FILE = Path.home() / ".config" / "autostart" / "airpods-manager.desktop"
+ASSETS = Path(__file__).resolve().parent / "assets"
+CASE_GAP = 12          # seconds without adverts => case closed (buds back in, lid shut)
+
+DEFAULT_CONFIG = {
+    "device_mac": "",          # classic BR/EDR address of the paired buds
+    "rssi_threshold": -70,     # adverts weaker than this are ignored (neighbours' AirPods)
+    "auto_connect": True,      # connect when the case opens near the laptop
+    "case_open_popup": True,   # tray popup with animation + battery when the case opens
+    "popup_position": "bottom-right",
+    "popup_seconds": 10,
+    "lid_hold": 1.5,           # seconds the animation pauses on the open lid before the buds come out
+    "low_battery": 20,         # notify when a bud drops to this %
+    "start_minimized": False,
+    "use_aap": True,
+}
+
+APPLE_CID = 0x004C
+MODELS = {
+    0x0220: "AirPods (1st gen)", 0x0F20: "AirPods (2nd gen)", 0x1320: "AirPods (3rd gen)",
+    0x1920: "AirPods 4", 0x1B20: "AirPods 4 (ANC)", 0x0E20: "AirPods Pro",
+    0x1420: "AirPods Pro 2", 0x2420: "AirPods Pro 2 (USB-C)", 0x0A20: "AirPods Max",
+    0x1F20: "AirPods Max (USB-C)", 0x2720: "AirPods Pro 3",
+}
+
+# Airoha RACE (read-only use).  Framing from auracast-research/race-toolkit.
+AIROHA_SERVICE = "5052494d-2dab-0341-6972-6f6861424c45"
+AIROHA_TX = "43484152-2dab-3241-6972-6f6861424c45"   # we write here
+AIROHA_RX = "43484152-2dab-3141-6972-6f6861424c45"   # notifications
+RACE_READ_SDK_VERSION = 0x0301
+RACE_GET_BUILD_VERSION = 0x1E08
+
+# AAP (Apple Accessory Protocol), community-documented by LibrePods.
+AAP_PSM = 0x1001
+AAP_HANDSHAKE = bytes.fromhex("00000400010002000000000000000000")
+AAP_NOTIFY_ALL = bytes.fromhex("040004000F00FFFFFEFF")
+NOISE_MODES = {1: "Off", 2: "Noise cancellation", 3: "Transparency", 4: "Adaptive"}
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    try:
+        cfg.update(json.loads(CONFIG_FILE.read_text()))
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_config(cfg):
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(cfg, indent=2))
+
+
+# --------------------------------------------------------------------------- decoding
+@dataclass
+class PodState:
+    left: int | None = None        # percent, None = unknown / not connected
+    right: int | None = None
+    case: int | None = None
+    left_charging: bool = False
+    right_charging: bool = False
+    case_charging: bool = False
+    left_in_ear: bool | None = None
+    right_in_ear: bool | None = None
+    model: str = ""
+    rssi: int = -127
+    source: str = ""               # "advert" | "AAP" | "headset"
+    address: str = ""              # advertiser address (reps: same as the classic MAC)
+    in_case: bool | None = None    # both buds in the case
+    status: int = 0                # raw advert status byte (for debugging)
+    stamp: float = field(default_factory=time.monotonic)
+
+
+def _nibble_pct(n):
+    return n * 10 if 0 <= n <= 10 else None
+
+
+def decode_proximity(data: bytes, rssi: int) -> PodState | None:
+    """Decode Apple proximity-pairing manufacturer data (company id already stripped).
+
+    Layout as used by OpenPods/MaterialPods:
+      [0]=0x07 [1]=len [2]=prefix [3:5]=model [5]=status [6]=pod levels
+      [7]=charge flags (hi nibble) | case level (lo nibble) [8]=lid
+    """
+    if len(data) < 9 or data[0] != 0x07 or data[1] < 0x19 or data[2] != 0x01:
+        # Only the full "paired" status message carries battery/status. Reps also send a
+        # short 07 0F 00 ... message (with their address) when the lid closes - ignore it.
+        return None
+    model_id = int.from_bytes(data[3:5], "big")
+    status, pods, flags_case = data[5], data[6], data[7]
+    flipped = (status & 0x20) == 0          # which pod is reporting ("primary")
+    hi, lo = pods >> 4, pods & 0x0F
+    left, right = (hi, lo) if flipped else (lo, hi)
+    flags, case = flags_case >> 4, flags_case & 0x0F
+    # Status bits (as decoded by AirPodsDesktop): 0x02 broadcasting bud in ear,
+    # 0x08 other bud in ear, 0x04 both buds in case, 0x20 broadcaster is the left bud.
+    cur_ear, other_ear = bool(status & 0x02), bool(status & 0x08)
+    left_ear, right_ear = (cur_ear, other_ear) if status & 0x20 else (other_ear, cur_ear)
+    lch = bool(flags & (0b10 if flipped else 0b01))
+    rch = bool(flags & (0b01 if flipped else 0b10))
+    return PodState(
+        in_case=bool(status & 0x04) or (lch and rch), status=status,
+        left_in_ear=left_ear, right_in_ear=right_ear,
+        left=_nibble_pct(left), right=_nibble_pct(right), case=_nibble_pct(case),
+        left_charging=lch, right_charging=rch,
+        case_charging=bool(flags & 0b100),
+        model=MODELS.get(model_id, f"Unknown model 0x{model_id:04X}"),
+        rssi=rssi, source="advert")
+
+
+def race_packet(cmd_id: int, payload: bytes = b"", head=0x05, kind=0x5A) -> bytes:
+    import struct
+    return struct.pack("<BBHH", head, kind, len(payload) + 2, cmd_id) + payload
+
+
+# --------------------------------------------------------------------------- BLE + BlueZ worker
+class Bus(QObject):
+    """Signals from the background threads to the GUI (queued across threads)."""
+    advert = pyqtSignal(object)             # PodState
+    lid_closed = pyqtSignal(str)            # address that sent the short "closing" message
+    devices = pyqtSignal(list)              # list of dicts from BlueZ
+    log = pyqtSignal(str)
+    aap_state = pyqtSignal(str)             # "connected" / "unsupported: ..." / "disconnected"
+    aap_battery = pyqtSignal(object)        # PodState
+    aap_noise = pyqtSignal(int)
+    race_info = pyqtSignal(str)
+
+
+class BluetoothWorker:
+    """Runs an asyncio loop in a thread: BLE advert scanning + BlueZ D-Bus calls."""
+
+    def __init__(self, bus: Bus, simulate=False):
+        self.sig = bus
+        self.simulate = simulate
+        self.loop = asyncio.new_event_loop()
+        self.dbus = None
+        self.adapter = None
+        self.discovering = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def submit(self, coro):
+        """Schedule a coroutine from the GUI thread; errors are logged."""
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        fut.add_done_callback(self._report)
+        return fut
+
+    def _report(self, fut):
+        exc = fut.exception()
+        if exc:
+            self.sig.log.emit(f"Error: {exc}")
+
+    def _run(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_until_complete(self._main())
+
+    async def _main(self):
+        if self.simulate:
+            await self._simulate()
+            return
+        from bleak import BleakScanner
+        from dbus_fast import BusType
+        from dbus_fast.aio import MessageBus
+        self.dbus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        await self._find_adapter()
+
+        def on_adv(dev, adv):
+            data = adv.manufacturer_data.get(APPLE_CID)
+            if data:
+                raw = bytes(data)
+                st = decode_proximity(raw, adv.rssi)
+                if st:
+                    st.address = dev.address.upper()
+                    self.sig.advert.emit(st)
+                elif len(raw) > 2 and raw[0] == 0x07 and raw[2] == 0x00:
+                    # Reps send 07 0F 00 <model> <address> ... as the lid shuts.
+                    self.sig.lid_closed.emit(dev.address.upper())
+
+        while True:
+            try:
+                async with BleakScanner(on_adv):
+                    while True:
+                        await self.refresh_devices()
+                        await asyncio.sleep(2)
+            except Exception as e:  # adapter off, BlueZ restart, ...
+                self.sig.log.emit(f"Scanner stopped ({e}); retrying in 5 s")
+                await asyncio.sleep(5)
+                await self._find_adapter()
+
+    async def _simulate(self):
+        # Mimics the real reps: adverts for ~2 s after the lid opens, then they connect and
+        # go quiet; closing the lid sends the short packet and they disconnect.
+        levels = [80, 60, 50]
+        script = ["advert"] * 2 + ["connected"] * 12 + ["lid_closed"] + ["closed"] * 10
+        for step in script * 100:
+            if step == "advert":
+                self.sig.advert.emit(PodState(left=levels[0], right=levels[1], case=levels[2],
+                                              case_charging=True, model="AirPods (simulated)",
+                                              rssi=-45, source="advert", address="AA:BB:CC:DD:EE:FF"))
+            elif step == "lid_closed":
+                self.sig.lid_closed.emit("AA:BB:CC:DD:EE:FF")
+            self.sig.devices.emit([{"path": "/sim", "mac": "AA:BB:CC:DD:EE:FF", "name": "AirPods",
+                                    "paired": True, "connected": step == "connected", "trusted": True,
+                                    "icon": "audio-headphones", "battery": None, "uuids": []}])
+            await asyncio.sleep(1)
+
+    # ---- low-level D-Bus helpers
+    async def _call(self, path, iface, member, signature="", body=None, dest="org.bluez"):
+        from dbus_fast import Message, MessageType
+        reply = await self.dbus.call(Message(destination=dest, path=path, interface=iface,
+                                             member=member, signature=signature,
+                                             body=body or []))
+        if reply.message_type == MessageType.ERROR:
+            raise RuntimeError(f"{member}: {reply.error_name} {reply.body[0] if reply.body else ''}")
+        return reply.body
+
+    async def _objects(self):
+        (objs,) = await self._call("/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects")
+        return objs
+
+    async def _find_adapter(self):
+        for path, ifaces in (await self._objects()).items():
+            if "org.bluez.Adapter1" in ifaces:
+                self.adapter = path
+                return
+        self.sig.log.emit("No Bluetooth adapter found")
+
+    async def refresh_devices(self):
+        out = []
+        for path, ifaces in (await self._objects()).items():
+            d = ifaces.get("org.bluez.Device1")
+            if not d:
+                continue
+            v = {k: x.value for k, x in d.items()}
+            name = v.get("Alias") or v.get("Name") or ""
+            icon = v.get("Icon", "")
+            uuids = v.get("UUIDs", [])
+            audio = icon.startswith("audio") or "0000110b-0000-1000-8000-00805f9b34fb" in uuids
+            if not (audio or "pod" in name.lower()):
+                continue
+            bat = ifaces.get("org.bluez.Battery1", {}).get("Percentage")
+            out.append({"path": path, "mac": v.get("Address", ""), "name": name,
+                        "paired": v.get("Paired", False), "connected": v.get("Connected", False),
+                        "trusted": v.get("Trusted", False), "icon": icon, "uuids": uuids,
+                        "rssi": v.get("RSSI"), "battery": bat.value if bat else None})
+        self.sig.devices.emit(out)
+
+    # ---- actions (called via submit())
+    async def set_discovery(self, on: bool):
+        from dbus_fast import Variant
+        if on and not self.discovering:
+            await self._call(self.adapter, "org.bluez.Adapter1", "SetDiscoveryFilter", "a{sv}",
+                             [{"Transport": Variant("s", "auto")}])
+            await self._call(self.adapter, "org.bluez.Adapter1", "StartDiscovery")
+            self.discovering = True
+            self.sig.log.emit("Searching for devices in pairing mode...")
+        elif not on and self.discovering:
+            self.discovering = False
+            try:
+                await self._call(self.adapter, "org.bluez.Adapter1", "StopDiscovery")
+            except RuntimeError:
+                pass
+            self.sig.log.emit("Search stopped")
+
+    async def pair(self, path):
+        await self._ensure_agent()
+        self.sig.log.emit("Pairing...")
+        await self._call(path, "org.bluez.Device1", "Pair")
+        await self.set_prop(path, "Trusted", True)
+        self.sig.log.emit("Paired and trusted. Connecting...")
+        await self.connect(path)
+
+    async def connect(self, path):
+        await self._call(path, "org.bluez.Device1", "Connect")
+        self.sig.log.emit("Connected")
+        await self.refresh_devices()
+
+    async def disconnect(self, path):
+        await self._call(path, "org.bluez.Device1", "Disconnect")
+        self.sig.log.emit("Disconnected")
+        await self.refresh_devices()
+
+    async def forget(self, path):
+        await self._call(self.adapter, "org.bluez.Adapter1", "RemoveDevice", "o", [path])
+        self.sig.log.emit("Device removed")
+        await self.refresh_devices()
+
+    async def set_prop(self, path, prop, value):
+        from dbus_fast import Variant
+        sig = "b" if isinstance(value, bool) else "s"
+        await self._call(path, "org.freedesktop.DBus.Properties", "Set", "ssv",
+                         ["org.bluez.Device1", prop, Variant(sig, value)])
+
+    async def _ensure_agent(self):
+        """Register a Just-Works agent so pairing doesn't wait on a desktop prompt."""
+        if getattr(self, "_agent", None):
+            return
+        from dbus_fast.service import ServiceInterface, method
+
+        class Agent(ServiceInterface):
+            def __init__(self):
+                super().__init__("org.bluez.Agent1")
+
+            @method()
+            def Release(self): pass
+
+            @method()
+            def RequestConfirmation(self, device: "o", passkey: "u"): pass
+
+            @method()
+            def RequestAuthorization(self, device: "o"): pass
+
+            @method()
+            def AuthorizeService(self, device: "o", uuid: "s"): pass
+
+            @method()
+            def Cancel(self): pass
+
+        self._agent = Agent()
+        self.dbus.export("/airpods_manager/agent", self._agent)
+        await self._call("/org/bluez", "org.bluez.AgentManager1", "RegisterAgent", "os",
+                         ["/airpods_manager/agent", "NoInputNoOutput"])
+
+    async def race_probe(self, mac_hint: str):
+        """Read-only Airoha check: find an Airoha GATT service and ask for the SDK version."""
+        from bleak import BleakClient, BleakScanner
+        self.sig.race_info.emit("Scanning for an Airoha BLE service (10 s)...")
+        found = await BleakScanner.discover(timeout=10, return_adv=True,
+                                            service_uuids=[AIROHA_SERVICE])
+        cands = [d for d, a in found.values()]
+        if not cands:
+            # Some firmwares don't advertise the UUID; try the classic address over LE.
+            cands = [mac_hint] if mac_hint else []
+        if not cands:
+            self.sig.race_info.emit("No Airoha RACE service found (open the case, buds connected).")
+            return
+        for target in cands:
+            try:
+                async with BleakClient(target, timeout=10) as c:
+                    if not c.services.get_service(AIROHA_SERVICE):
+                        continue
+                    replies = asyncio.Queue()
+                    await c.start_notify(AIROHA_RX, lambda _h, d: replies.put_nowait(bytes(d)))
+                    lines = [f"Airoha RACE service found on {getattr(target, 'address', target)}"]
+                    for name, cid in (("SDK version", RACE_READ_SDK_VERSION),
+                                      ("Build version", RACE_GET_BUILD_VERSION)):
+                        await c.write_gatt_char(AIROHA_TX, race_packet(cid), response=True)
+                        try:
+                            r = await asyncio.wait_for(replies.get(), 3)
+                            text = r[6:].decode("utf-8", "replace").strip("\x00 ")
+                            lines.append(f"{name}: {text or r.hex(' ')}")
+                        except asyncio.TimeoutError:
+                            lines.append(f"{name}: no reply")
+                    self.sig.race_info.emit("\n".join(lines))
+                    return
+            except Exception as e:
+                self.sig.race_info.emit(f"{getattr(target, 'address', target)}: {e}")
+        self.sig.race_info.emit("Airoha service not reachable over BLE on this device.")
+
+
+# --------------------------------------------------------------------------- AAP client
+class AapClient:
+    """Apple Accessory Protocol over L2CAP. Works on real AirPods; on reps it may be refused."""
+
+    def __init__(self, bus: Bus):
+        self.sig = bus
+        self.sock = None
+        self.mac = None
+        self.stop = threading.Event()
+        self.thread = None
+        self.unsupported = set()   # MACs that refused AAP this session
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, mac):
+        if self.running() or mac in self.unsupported:
+            return
+        self.mac = mac
+        self.stop.clear()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stop.set()
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    def send(self, data: bytes):
+        if self.sock:
+            try:
+                self.sock.send(data)
+            except OSError as e:
+                self.sig.log.emit(f"AAP send failed: {e}")
+
+    def set_noise(self, mode: int):
+        self.send(bytes([0x04, 0, 0x04, 0, 0x09, 0, 0x0D, mode, 0, 0, 0]))
+
+    def rename(self, name: str):
+        n = name.encode()[:32]
+        self.send(bytes([0x04, 0, 0x04, 0, 0x1A, 0, 0x01, len(n), 0]) + n)
+
+    def _run(self):
+        try:
+            s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP)
+            s.settimeout(6)
+            s.connect((self.mac, AAP_PSM))
+        except OSError as e:
+            self.unsupported.add(self.mac)
+            self.sig.aap_state.emit(f"unsupported: {e.strerror or e}")
+            return
+        self.sock = s
+        try:
+            s.send(AAP_HANDSHAKE)
+            s.send(AAP_NOTIFY_ALL)
+            s.settimeout(1)
+            got_any = False
+            deadline = time.monotonic() + 8
+            self.sig.aap_state.emit("connected")
+            while not self.stop.is_set():
+                try:
+                    pkt = s.recv(1024)
+                except socket.timeout:
+                    if not got_any and time.monotonic() > deadline:
+                        self.unsupported.add(self.mac)
+                        self.sig.aap_state.emit("unsupported: channel opened but no AAP replies")
+                        return
+                    continue
+                if not pkt:
+                    break
+                got_any = True
+                self._parse(pkt)
+        except OSError as e:
+            self.sig.log.emit(f"AAP link closed: {e}")
+        finally:
+            self.sock = None
+            try:
+                s.close()
+            except OSError:
+                pass
+            if self.mac not in self.unsupported:
+                self.sig.aap_state.emit("disconnected")
+
+    def _parse(self, p: bytes):
+        if len(p) < 7 or p[:4] != b"\x04\x00\x04\x00":
+            return
+        op = p[4]
+        if op == 0x04:                       # battery
+            st = PodState(source="AAP")
+            count, i = p[6], 7
+            for _ in range(count):
+                if i + 3 >= len(p):
+                    break
+                kind, level, status = p[i], p[i + 2], p[i + 3]
+                i += 5
+                ok = status != 0x04          # 0x04 = disconnected
+                charging = status == 0x01
+                if kind == 0x04:
+                    st.left, st.left_charging = (level if ok else None), charging
+                elif kind == 0x02:
+                    st.right, st.right_charging = (level if ok else None), charging
+                elif kind == 0x08:
+                    st.case, st.case_charging = (level if ok else None), charging
+            self.sig.aap_battery.emit(st)
+        elif op == 0x06 and len(p) >= 8:     # ear detection: 0 in ear, 1 out, 2 in case
+            st = PodState(source="AAP-ear")
+            st.left_in_ear, st.right_in_ear = p[6] == 0, p[7] == 0
+            self.sig.aap_battery.emit(st)
+        elif op == 0x09 and p[6] == 0x0D and len(p) >= 8:
+            self.sig.aap_noise.emit(p[7])
+
+
+# --------------------------------------------------------------------------- GUI widgets
+def battery_color(pct):
+    if pct is None:
+        return "#777"
+    return "#d9534f" if pct <= 20 else "#f0ad4e" if pct <= 40 else "#5cb85c"
+
+
+class BatteryCard(QFrame):
+    def __init__(self, title):
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        lay = QVBoxLayout(self)
+        self.title = QLabel(title)
+        self.title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        f = QFont()
+        f.setPointSize(11)
+        f.setBold(True)
+        self.title.setFont(f)
+        self.pct = QLabel("--")
+        self.pct.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        f2 = QFont()
+        f2.setPointSize(26)
+        self.pct.setFont(f2)
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 100)
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(10)
+        self.extra = QLabel("")
+        self.extra.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        for w in (self.title, self.pct, self.bar, self.extra):
+            lay.addWidget(w)
+
+    def set(self, pct, charging=False, extra=""):
+        self.pct.setText("--" if pct is None else f"{pct}%")
+        self.bar.setValue(pct or 0)
+        self.bar.setStyleSheet(f"QProgressBar::chunk {{ background: {battery_color(pct)}; }}")
+        bits = (["⚡ charging"] if charging else []) + ([extra] if extra else [])
+        self.extra.setText("  ".join(bits))
+
+
+def tray_icon(pct):
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setBrush(QColor(battery_color(pct)))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.drawRoundedRect(4, 4, 56, 56, 14, 14)
+    p.setPen(QColor("white"))
+    f = QFont()
+    f.setBold(True)
+    f.setPixelSize(28 if pct is not None and pct < 100 else 22)
+    p.setFont(f)
+    p.drawText(pm.rect(), Qt.AlignmentFlag.AlignCenter, "?" if pct is None else str(pct))
+    p.end()
+    return QIcon(pm)
+
+
+# --------------------------------------------------------------------------- case animation + popup
+class CaseAnimation(QLabel):
+    """Plays the rendered case animation between three poses: closed, open, buds out.
+
+    Frames live in assets/case_open/NNNN.png; animation.json says which frame is
+    which pose (the render runs backwards, so playback may go from high to low numbers).
+    """
+    arrived = pyqtSignal(str)
+    POSES = ("closed", "open", "out")
+
+    def __init__(self, size=200):
+        super().__init__()
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.frames = []
+        self.marks = {}
+        order = []
+        folder = ASSETS / "case_open"
+        try:
+            meta = json.loads((folder / "animation.json").read_text())
+            a, b = meta["closed_frame"], meta["out_frame"]
+            order = list(range(a, b - 1, -1)) if a > b else list(range(a, b + 1))
+            self.marks = {"closed": 0, "open": order.index(meta["open_frame"]), "out": len(order) - 1}
+            dpr = QGuiApplication.primaryScreen().devicePixelRatio() if QGuiApplication.primaryScreen() else 1
+            crop = meta.get("crop")
+            for n in order:
+                pm = QPixmap(str(folder / f"{n:04d}.png"))
+                if pm.isNull():
+                    continue
+                if crop:
+                    pm = pm.copy(*crop)
+                pm = pm.scaled(int(size * dpr), int(size * dpr), Qt.AspectRatioMode.KeepAspectRatio,
+                               Qt.TransformationMode.SmoothTransformation)
+                pm.setDevicePixelRatio(dpr)
+                self.frames.append(pm)
+            interval = int(1000 / meta.get("fps", 30))
+        except (OSError, ValueError, KeyError):
+            interval = 33
+        if not order or len(self.frames) != len(order):
+            self.frames = []       # missing / broken assets: show nothing rather than glitch
+        self.setVisible(bool(self.frames))
+        if self.frames:
+            r = self.frames[0].deviceIndependentSize()
+            self.setFixedSize(int(r.width()), int(r.height()))
+        self.pos_ = 0
+        self.goal = "closed"
+        self.timer = QTimer(self, interval=interval, timeout=self._step)
+        self.hold = QTimer(self, singleShot=True, timeout=lambda: self._go("out"))
+        self._then_out = False
+        self._show(0)
+
+    def _show(self, i):
+        if self.frames:
+            self.pos_ = max(0, min(i, len(self.frames) - 1))
+            self.setPixmap(self.frames[self.pos_])
+
+    def jump(self, pose):
+        self.timer.stop()
+        self.hold.stop()
+        self.goal = pose
+        self._show(self.marks.get(pose, 0))
+
+    def play_full(self, hold_s):
+        """Closed -> lid open, pause hold_s seconds, -> buds out."""
+        self.jump("closed")
+        self._go("open")
+        self.hold.setInterval(int(hold_s * 1000))
+        self._then_out = True
+        if not self.frames:
+            self._arrive()
+
+    def play_to(self, pose):
+        self.hold.stop()
+        self._then_out = False
+        self._go(pose)
+
+    def duration(self, hold_s=0.0):
+        """Seconds a full play takes."""
+        return len(self.frames) * self.timer.interval() / 1000 + hold_s
+
+    def _go(self, pose):
+        self.goal = pose
+        if not self.frames or self.pos_ == self.marks[pose]:
+            self.timer.stop()
+            self._arrive()
+        elif not self.timer.isActive():
+            self.timer.start()
+
+    def _arrive(self):
+        if self.goal == "open" and self._then_out:
+            self._then_out = False
+            self.hold.start()
+        self.arrived.emit(self.goal)
+
+    def _step(self):
+        target = self.marks[self.goal]
+        self._show(self.pos_ + (1 if target > self.pos_ else -1))
+        if self.pos_ == target:
+            self.timer.stop()
+            self._arrive()
+
+
+class BatteryRing(QWidget):
+    def __init__(self, title):
+        super().__init__()
+        self.title = title
+        self.pct = None
+        self.charging = False
+        self.note = ""
+        self.setFixedSize(84, 104)
+
+    def set(self, pct, charging=False, note=""):
+        self.pct, self.charging, self.note = pct, charging, note
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(12, 4, 60, 60)
+        p.setPen(QPen(QColor(255, 255, 255, 40), 6))
+        p.drawEllipse(r)
+        if self.pct is not None:
+            p.setPen(QPen(QColor(battery_color(self.pct)), 6, cap=Qt.PenCapStyle.RoundCap))
+            p.drawArc(r, 90 * 16, -int(360 * 16 * self.pct / 100))
+        p.setPen(QColor("white"))
+        f = QFont()
+        f.setPixelSize(15)
+        f.setBold(True)
+        p.setFont(f)
+        text = "--" if self.pct is None else f"{self.pct}%"
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+        if self.charging:
+            f.setPixelSize(13)
+            p.setFont(f)
+            p.setPen(QColor("#f5d142"))
+            p.drawText(QRectF(12, 42, 60, 18), Qt.AlignmentFlag.AlignCenter, "⚡")
+        f.setPixelSize(12)
+        f.setBold(False)
+        p.setFont(f)
+        p.setPen(QColor(220, 220, 220))
+        p.drawText(QRectF(0, 68, 84, 16), Qt.AlignmentFlag.AlignCenter, self.title)
+        if self.note:
+            p.setPen(QColor(150, 200, 255))
+            p.drawText(QRectF(0, 85, 84, 16), Qt.AlignmentFlag.AlignCenter, self.note)
+        p.end()
+
+
+class TrayPopup(QWidget):
+    """Frameless, always-on-top card shown next to the tray (like the iPhone pop-up)."""
+
+    def __init__(self, owner):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self.owner = owner
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setWindowTitle(APP_NAME)
+        self.setStyleSheet("QLabel { color: white; } QPushButton { color: white; background: rgba(255,255,255,30);"
+                           " border: none; border-radius: 8px; padding: 5px 12px; }"
+                           " QPushButton:hover { background: rgba(255,255,255,55); }"
+                           " QPushButton#x { background: transparent; font-size: 15px; padding: 0 4px; }")
+        v = QVBoxLayout(self)
+        v.setContentsMargins(18, 12, 18, 16)
+        top = QHBoxLayout()
+        self.title = QLabel("AirPods")
+        f = QFont()
+        f.setPixelSize(17)
+        f.setBold(True)
+        self.title.setFont(f)
+        x = QPushButton("✕", objectName="x")
+        x.clicked.connect(self.hide)
+        top.addWidget(self.title, 1)
+        top.addWidget(x)
+        v.addLayout(top)
+        self.anim = CaseAnimation(250)
+        self.anim.arrived.connect(self._arrived)
+        v.addWidget(self.anim, 0, Qt.AlignmentFlag.AlignHCenter)
+        rings = QHBoxLayout()
+        self.ring_l, self.ring_c, self.ring_r = BatteryRing("Left"), BatteryRing("Case"), BatteryRing("Right")
+        for r in (self.ring_l, self.ring_c, self.ring_r):
+            rings.addWidget(r)
+        v.addLayout(rings)
+        self.warn = QLabel("")
+        self.warn.setStyleSheet("color: #ff8a80; font-weight: bold;")
+        self.warn.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.warn.hide()
+        v.addWidget(self.warn)
+        bottom = QHBoxLayout()
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: #bbb;")
+        self.btn_conn = QPushButton("Connect")
+        self.btn_conn.clicked.connect(owner._toggle_connection)
+        more = QPushButton("Settings")
+        more.clicked.connect(lambda: (self.hide(), owner.showNormal(), owner.raise_(), owner.activateWindow()))
+        bottom.addWidget(self.status, 1)
+        bottom.addWidget(self.btn_conn)
+        bottom.addWidget(more)
+        v.addLayout(bottom)
+        self.setFixedWidth(330)
+        self.hide_timer = QTimer(self, singleShot=True, timeout=self.hide)
+        self.closing = False
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(255, 255, 255, 35), 1))
+        p.setBrush(QColor(28, 30, 36, 240))
+        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 18, 18)
+        p.end()
+
+    # ---- content
+    def refresh(self, st, device, ear=(None, None)):
+        ear_note = lambda v: "in ear" if v else ""
+        if st:
+            self.title.setText((device or {}).get("name") or st.model or "AirPods")
+            self.ring_l.set(st.left, st.left_charging, ear_note(ear[0]))
+            self.ring_r.set(st.right, st.right_charging, ear_note(ear[1]))
+            self.ring_c.set(st.case, st.case_charging)
+        else:
+            self.title.setText((device or {}).get("name") or "AirPods")
+            for r in (self.ring_l, self.ring_c, self.ring_r):
+                r.set(None)
+        if not device:
+            self.status.setText("Not paired")
+            self.btn_conn.hide()
+        else:
+            self.status.setText("Connected" if device["connected"] else
+                                "Open the case to see battery" if not st else "Not connected")
+            self.btn_conn.setText("Disconnect" if device["connected"] else "Connect")
+            self.btn_conn.show()
+
+    def set_warning(self, text):
+        self.warn.setText(text)
+        self.warn.setVisible(bool(text))
+        self.adjustSize()
+
+    # ---- showing / hiding
+    def present(self, case_open=True, auto_hide=True):
+        """Show the popup. With the case open, play lid-open -> pause -> buds-out."""
+        self.closing = False
+        extra = 0
+        if not self.isVisible():
+            self.adjustSize()
+            self._place()
+            self.show()
+            if case_open:
+                hold = self.owner.cfg["lid_hold"]
+                self.anim.play_full(hold)
+                extra = self.anim.duration(hold)
+            else:
+                self.anim.jump("closed")
+        if auto_hide and not self.underMouse():
+            self.hide_timer.start(int((self.owner.cfg["popup_seconds"] + extra) * 1000))
+        else:
+            self.hide_timer.stop()
+
+    def case_closed(self):
+        if self.isVisible():
+            self.closing = True
+            self.hide_timer.stop()
+            self.anim.play_to("closed")
+
+    def _arrived(self, pose):
+        if pose == "closed" and self.closing:
+            QTimer.singleShot(600, self._finish_close)
+
+    def _finish_close(self):
+        if self.closing:
+            self.closing = False
+            self.hide()
+
+    def hideEvent(self, e):
+        self.hide_timer.stop()
+        self.set_warning("")
+        super().hideEvent(e)
+
+    def enterEvent(self, e):
+        self.hide_timer.stop()
+        super().enterEvent(e)
+
+    def leaveEvent(self, e):
+        if not self.closing:
+            self.hide_timer.start(4000)
+        super().leaveEvent(e)
+
+    def _place(self):
+        screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
+        g = screen.availableGeometry()
+        m = 12
+        w, h = self.width(), self.sizeHint().height()
+        pos = self.owner.cfg.get("popup_position", "bottom-right")
+        x = {"left": g.left() + m, "center": g.center().x() - w // 2}.get(pos.split("-")[1], g.right() - w - m)
+        y = g.top() + m if pos.startswith("top") else g.bottom() - h - m
+        self.move(QPoint(x, y))
+
+
+# --------------------------------------------------------------------------- main window
+class MainWindow(QMainWindow):
+    def __init__(self, simulate=False):
+        super().__init__()
+        self.cfg = load_config()
+        self.simulate = simulate
+        self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(QIcon.fromTheme("audio-headphones"))
+        self.resize(620, 520)
+
+        self.sig = Bus()
+        self.bt = BluetoothWorker(self.sig, simulate)
+        self.aap = AapClient(self.sig)
+        self.devices = []
+        self.state = None            # latest PodState (merged)
+        self.last_advert = 0.0
+        self.aap_live = False
+        self.ear = (None, None)
+        self.notified_low = set()
+        self.case_visible = False    # adverts are arriving (case open or buds out)
+        self.popup = TrayPopup(self)
+
+        tabs = QTabWidget()
+        tabs.addTab(self._battery_tab(), "Battery")
+        tabs.addTab(self._pairing_tab(), "Pairing")
+        tabs.addTab(self._settings_tab(), "Settings")
+        tabs.addTab(self._device_tab(), "Device")
+        self.setCentralWidget(tabs)
+
+        self._tray()
+        self.sig.advert.connect(self.on_advert)
+        self.sig.lid_closed.connect(self.on_lid_closed)
+        self.sig.devices.connect(self.on_devices)
+        self.sig.log.connect(self.log)
+        self.sig.aap_state.connect(self.on_aap_state)
+        self.sig.aap_battery.connect(self.on_aap_battery)
+        self.sig.aap_noise.connect(self.on_aap_noise)
+        self.sig.race_info.connect(lambda t: self.race_out.append(t))
+
+        self.tick = QTimer(self, interval=1000, timeout=self.on_tick)
+        self.tick.start()
+        self.bt.start()
+
+    # ---- tabs
+    def _battery_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        self.model_lbl = QLabel("Open the case near this computer...")
+        self.model_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        f = QFont()
+        f.setPointSize(13)
+        self.model_lbl.setFont(f)
+        v.addWidget(self.model_lbl)
+        self.main_anim = CaseAnimation(180)
+        v.addWidget(self.main_anim, 0, Qt.AlignmentFlag.AlignHCenter)
+        row = QHBoxLayout()
+        self.card_l, self.card_r, self.card_c = BatteryCard("Left"), BatteryCard("Right"), BatteryCard("Case")
+        for c in (self.card_l, self.card_r, self.card_c):
+            row.addWidget(c)
+        v.addLayout(row)
+        self.src_lbl = QLabel("")
+        self.src_lbl.setStyleSheet("color: gray")
+        self.src_lbl.setWordWrap(True)
+        v.addWidget(self.src_lbl)
+        self.conn_lbl = QLabel("")
+        v.addWidget(self.conn_lbl)
+        v.addStretch(1)
+        return w
+
+    def _pairing_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        help_ = QLabel("To pair: put both buds in the case, open the lid, and hold the case button "
+                       "until the light flashes white. Then press <b>Search</b> and pair the device "
+                       "that appears.")
+        help_.setWordWrap(True)
+        v.addWidget(help_)
+        self.dev_list = QListWidget()
+        self.dev_list.currentRowChanged.connect(self._update_buttons)
+        v.addWidget(self.dev_list, 1)
+        row = QHBoxLayout()
+        self.btn_search = QPushButton("Search", checkable=True)
+        self.btn_search.toggled.connect(lambda on: self.bt.submit(self.bt.set_discovery(on)))
+        self.btn_pair = QPushButton("Pair")
+        self.btn_conn = QPushButton("Connect")
+        self.btn_disc = QPushButton("Disconnect")
+        self.btn_use = QPushButton("Use as my AirPods")
+        self.btn_forget = QPushButton("Forget")
+        self.btn_pair.clicked.connect(lambda: self._act("pair"))
+        self.btn_conn.clicked.connect(lambda: self._act("connect"))
+        self.btn_disc.clicked.connect(lambda: self._act("disconnect"))
+        self.btn_forget.clicked.connect(lambda: self._act("forget"))
+        self.btn_use.clicked.connect(self._use_device)
+        for b in (self.btn_search, self.btn_pair, self.btn_conn, self.btn_disc, self.btn_use, self.btn_forget):
+            row.addWidget(b)
+        v.addLayout(row)
+        self.log_box = QTextEdit(readOnly=True)
+        self.log_box.setMaximumHeight(110)
+        v.addWidget(self.log_box)
+        self._update_buttons()
+        return w
+
+    def _settings_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+
+        g = QGroupBox("Earbud settings")
+        f = QFormLayout(g)
+        self.noise = QComboBox()
+        for k, name in NOISE_MODES.items():
+            self.noise.addItem(name, k)
+        self.noise.activated.connect(lambda _i: self.aap.set_noise(self.noise.currentData()))
+        f.addRow("Noise control:", self.noise)
+        nrow = QHBoxLayout()
+        self.name_edit = QLineEdit()
+        self.name_edit.setPlaceholderText("New name")
+        self.btn_rename = QPushButton("Rename")
+        self.btn_rename.clicked.connect(self._rename)
+        nrow.addWidget(self.name_edit)
+        nrow.addWidget(self.btn_rename)
+        f.addRow("Name:", nrow)
+        self.profile = QComboBox()
+        self.profile.activated.connect(self._set_profile)
+        f.addRow("Audio profile:", self.profile)
+        self.aap_lbl = QLabel("AAP: not connected")
+        self.aap_lbl.setWordWrap(True)
+        self.aap_lbl.setStyleSheet("color: gray")
+        f.addRow(self.aap_lbl)
+        v.addWidget(g)
+
+        g2 = QGroupBox("App behaviour")
+        f2 = QFormLayout(g2)
+        self.cb_auto = QCheckBox("Connect automatically when the case is opened")
+        self.cb_popup = QCheckBox("Show the popup when the case is opened")
+        self.cb_aap = QCheckBox("Use AAP (Apple protocol) when the buds support it")
+        self.cb_min = QCheckBox("Start minimized to tray")
+        self.cb_autostart = QCheckBox("Start on login")
+        self.cb_autostart.setChecked(AUTOSTART_FILE.exists())
+        self.sp_low = QSpinBox(suffix=" %", minimum=0, maximum=50, singleStep=5)
+        self.sp_rssi = QSpinBox(suffix=" dBm", minimum=-100, maximum=-30)
+        self.sp_rssi.setToolTip("Adverts weaker than this are ignored, so other people's AirPods don't show up.")
+        for cb, key in ((self.cb_auto, "auto_connect"), (self.cb_popup, "case_open_popup"),
+                        (self.cb_aap, "use_aap"), (self.cb_min, "start_minimized")):
+            cb.setChecked(self.cfg[key])
+            cb.toggled.connect(lambda on, k=key: self._set_cfg(k, on))
+            f2.addRow(cb)
+        f2.addRow(self.cb_autostart)
+        self.cb_autostart.toggled.connect(self._autostart)
+        self.sp_low.setValue(self.cfg["low_battery"])
+        self.sp_low.valueChanged.connect(lambda x: self._set_cfg("low_battery", x))
+        f2.addRow("Low battery warning at:", self.sp_low)
+        self.pos_combo = QComboBox()
+        for key, label in (("bottom-right", "Bottom right"), ("bottom-center", "Bottom centre"),
+                           ("bottom-left", "Bottom left"), ("top-right", "Top right"),
+                           ("top-center", "Top centre"), ("top-left", "Top left")):
+            self.pos_combo.addItem(label, key)
+        self.pos_combo.setCurrentIndex(max(0, self.pos_combo.findData(self.cfg["popup_position"])))
+        self.pos_combo.activated.connect(lambda _i: (self._set_cfg("popup_position", self.pos_combo.currentData()),
+                                                     self.popup.hide(), self._show_popup()))
+        f2.addRow("Popup position:", self.pos_combo)
+        self.sp_hold = QDoubleSpinBox(suffix=" s", minimum=0, maximum=30, singleStep=0.5, decimals=1)
+        self.sp_hold.setValue(self.cfg["lid_hold"])
+        self.sp_hold.setToolTip("How long the animation pauses on the open lid before the buds come out")
+        self.sp_hold.valueChanged.connect(lambda x: self._set_cfg("lid_hold", x))
+        f2.addRow("Pause on open lid:", self.sp_hold)
+        self.sp_secs = QSpinBox(suffix=" s", minimum=3, maximum=60)
+        self.sp_secs.setValue(self.cfg["popup_seconds"])
+        self.sp_secs.valueChanged.connect(lambda x: self._set_cfg("popup_seconds", x))
+        f2.addRow("Hide popup after:", self.sp_secs)
+        self.sp_rssi.setValue(self.cfg["rssi_threshold"])
+        self.sp_rssi.valueChanged.connect(lambda x: self._set_cfg("rssi_threshold", x))
+        f2.addRow("Signal threshold:", self.sp_rssi)
+        v.addWidget(g2)
+        v.addStretch(1)
+        self._update_settings_enabled()
+        return w
+
+    def _device_tab(self):
+        w = QWidget()
+        v = QVBoxLayout(w)
+        self.info = QLabel("No device selected")
+        self.info.setWordWrap(True)
+        self.info.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        v.addWidget(self.info)
+        b = QPushButton("Probe Airoha chip (read-only firmware query)")
+        b.clicked.connect(lambda: self.bt.submit(self.bt.race_probe(self.cfg["device_mac"])))
+        v.addWidget(b)
+        self.race_out = QTextEdit(readOnly=True)
+        v.addWidget(self.race_out, 1)
+        return w
+
+    def _tray(self):
+        self.tray = QSystemTrayIcon(tray_icon(None), self)
+        m = QMenu()
+        self.tray_status = QAction("No AirPods seen", m, enabled=False)
+        m.addAction(self.tray_status)
+        m.addSeparator()
+        m.addAction("Show popup", self._show_popup)
+        m.addAction("Settings…", self.showNormal)
+        self.tray_conn = m.addAction("Connect / Disconnect", self._toggle_connection)
+        m.addSeparator()
+        m.addAction("Quit", QApplication.quit)
+        self.tray.setContextMenu(m)
+        self.tray.activated.connect(self._tray_clicked)
+        self.tray.show()
+
+    def _tray_clicked(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            if self.popup.isVisible():
+                self.popup.hide()
+            else:
+                self._show_popup()
+        elif reason == QSystemTrayIcon.ActivationReason.MiddleClick:
+            self.showNormal()
+
+    def _show_popup(self, auto_hide=False):
+        self.popup.refresh(self.state, self.my_device(), self.ear)
+        self.popup.present(self.case_visible, auto_hide=auto_hide)
+
+    # ---- helpers
+    def log(self, text):
+        self.log_box.append(time.strftime("%H:%M:%S ") + text)
+
+    def _set_cfg(self, key, value):
+        self.cfg[key] = value
+        save_config(self.cfg)
+        if key == "use_aap" and not value:
+            self.aap.close()
+
+    def _autostart(self, on):
+        if on:
+            AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+            launcher = Path(__file__).resolve().parent / "airpods-manager"
+            AUTOSTART_FILE.write_text(
+                f"[Desktop Entry]\nType=Application\nName={APP_NAME}\n"
+                f"Exec={launcher} --minimized\nIcon=audio-headphones\nX-GNOME-Autostart-enabled=true\n")
+        elif AUTOSTART_FILE.exists():
+            AUTOSTART_FILE.unlink()
+
+    def my_device(self):
+        for d in self.devices:
+            if d["mac"] == self.cfg["device_mac"]:
+                return d
+        return None
+
+    def selected_device(self):
+        item = self.dev_list.currentItem()
+        if not item:
+            return None
+        path = item.data(Qt.ItemDataRole.UserRole)
+        return next((d for d in self.devices if d["path"] == path), None)
+
+    def _act(self, what):
+        d = self.selected_device()
+        if not d:
+            return
+        if what == "forget" and QMessageBox.question(self, APP_NAME, f"Forget {d['name']}?") != QMessageBox.StandardButton.Yes:
+            return
+        if what == "pair":
+            self.btn_search.setChecked(False)
+            self._set_cfg("device_mac", d["mac"])
+        self.bt.submit(getattr(self.bt, what)(d["path"]))
+
+    def _use_device(self):
+        d = self.selected_device()
+        if d:
+            self._set_cfg("device_mac", d["mac"])
+            self.aap.close()
+            self.log(f"Using {d['name']} ({d['mac']})")
+            self.on_devices(self.devices)
+
+    def _toggle_connection(self):
+        d = self.my_device()
+        if d:
+            self.bt.submit(self.bt.disconnect(d["path"]) if d["connected"] else self.bt.connect(d["path"]))
+
+    def _update_buttons(self, *_):
+        d = self.selected_device()
+        self.btn_pair.setEnabled(bool(d and not d["paired"]))
+        self.btn_conn.setEnabled(bool(d and d["paired"] and not d["connected"]))
+        self.btn_disc.setEnabled(bool(d and d["connected"]))
+        self.btn_forget.setEnabled(bool(d and d["paired"]))
+        self.btn_use.setEnabled(bool(d and d["paired"] and d["mac"] != self.cfg["device_mac"]))
+
+    def _update_settings_enabled(self):
+        self.noise.setEnabled(self.aap_live)
+        d = self.my_device()
+        self.name_edit.setEnabled(bool(d))
+        self.btn_rename.setEnabled(bool(d))
+        self.profile.setEnabled(bool(d and d["connected"]))
+
+    def _rename(self):
+        d = self.my_device()
+        name = self.name_edit.text().strip()
+        if not (d and name):
+            return
+        if self.aap_live:
+            self.aap.rename(name)
+            self.log(f"Sent rename to the buds over AAP: {name}")
+        self.bt.submit(self.bt.set_prop(d["path"], "Alias", name))
+        if not self.aap_live:
+            self.log("Renamed on this computer only (the buds don't accept AAP rename)")
+
+    # ---- PipeWire profiles
+    def _card(self, mac):
+        try:
+            cards = json.loads(subprocess.run(["pactl", "-f", "json", "list", "cards"],
+                                              capture_output=True, text=True, timeout=5).stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return None
+        tag = mac.replace(":", "_")
+        return next((c for c in cards if tag in c.get("name", "")), None)
+
+    def _refresh_profiles(self):
+        d = self.my_device()
+        card = self._card(d["mac"]) if d and d["connected"] else None
+        self.profile.blockSignals(True)
+        self.profile.clear()
+        if card:
+            for name, p in card.get("profiles", {}).items():
+                if p.get("available", True) and name != "off":
+                    self.profile.addItem(p.get("description", name), name)
+            i = self.profile.findData(card.get("active_profile"))
+            self.profile.setCurrentIndex(max(i, 0))
+            self._card_name = card["name"]
+        self.profile.blockSignals(False)
+
+    def _set_profile(self, _i):
+        prof = self.profile.currentData()
+        if prof and getattr(self, "_card_name", None):
+            subprocess.run(["pactl", "set-card-profile", self._card_name, prof])
+            self.log(f"Audio profile -> {self.profile.currentText()}")
+
+    # ---- events
+    def on_devices(self, devs):
+        self.devices = devs
+        sel = self.selected_device()
+        sel_path = sel["path"] if sel else None
+        self.dev_list.blockSignals(True)
+        self.dev_list.clear()
+        for d in sorted(devs, key=lambda d: (not d["paired"], d["name"])):
+            mine = " ★" if d["mac"] == self.cfg["device_mac"] else ""
+            status = "connected" if d["connected"] else "paired" if d["paired"] else "found - not paired"
+            it = QListWidgetItem(QIcon.fromTheme(d["icon"] or "audio-headphones"),
+                                 f"{d['name'] or d['mac']}{mine}   ({d['mac']}, {status})")
+            it.setData(Qt.ItemDataRole.UserRole, d["path"])
+            self.dev_list.addItem(it)
+            if d["path"] == sel_path:
+                self.dev_list.setCurrentItem(it)
+        self.dev_list.blockSignals(False)
+        self._update_buttons()
+
+        mine = self.my_device()
+        if not self.cfg["device_mac"]:
+            # First run: adopt an already-paired AirPods-like device automatically.
+            cand = next((d for d in devs if d["paired"] and "pod" in d["name"].lower()), None)
+            if cand:
+                self._set_cfg("device_mac", cand["mac"])
+                mine = cand
+        if mine:
+            self.conn_lbl.setText(f"<b>{mine['name']}</b> — " + ("connected" if mine["connected"] else "not connected"))
+            self.tray_conn.setText("Disconnect" if mine["connected"] else "Connect")
+            self.info.setText(f"<b>{mine['name']}</b><br>Address: {mine['mac']}<br>"
+                              f"Paired: {mine['paired']}  Trusted: {mine['trusted']}  Connected: {mine['connected']}<br>"
+                              f"Headset-reported battery: {mine['battery'] if mine['battery'] is not None else 'n/a'}<br>"
+                              f"Services:<br>" + "<br>".join(mine["uuids"]))
+            if mine["connected"] and self.cfg["use_aap"] and not self.simulate:
+                self.aap.start(mine["mac"])
+            was = getattr(self, "_was_connected", None)
+            if mine["connected"] != was:
+                self._was_connected = mine["connected"]
+                self._refresh_profiles()
+                if was is not None:
+                    # Reps stop advertising once connected, so the connection itself is the
+                    # "lid open" signal, and a disconnect follows the lid closing.
+                    if mine["connected"] and not self.case_visible:
+                        self.case_visible = True
+                        self.last_advert = time.monotonic()
+                        self._on_case_opened()
+                    elif not mine["connected"] and self.case_visible:
+                        self._case_closed()
+            if not mine["connected"] and self.aap_live:
+                self.aap.close()
+        else:
+            self.conn_lbl.setText("No AirPods paired yet — see the Pairing tab.")
+        self._update_settings_enabled()
+        self.popup.refresh(self.state, mine, self.ear)
+
+    def on_advert(self, st: PodState):
+        now = time.monotonic()
+        mine = self.cfg["device_mac"].upper()
+        if mine and st.address == mine:
+            pass                      # our own buds (reps advertise with their real address)
+        elif st.rssi < self.cfg["rssi_threshold"]:
+            return
+        elif self.state and self.state.address == mine and now - self.state.stamp < 10:
+            return                    # don't let a stranger's AirPods replace ours
+        # With several sets nearby, stick to the strongest recent one.
+        if self.state and self.state.source == "advert" and now - self.state.stamp < 5 \
+                and st.rssi < self.state.rssi - 15:
+            return
+        case_opened = not self.case_visible
+        self.case_visible = True
+        self.last_advert = now
+        if not self.aap_live:
+            self.ear = (st.left_in_ear, st.right_in_ear)
+        if self.aap_live and self.state and self.state.source == "AAP":
+            # AAP gives finer levels; keep it, but take the model name from the advert.
+            self.state.model = st.model
+        else:
+            self.state = st
+        self._render()
+        if case_opened:
+            self._on_case_opened()
+
+    def _on_case_opened(self):
+        self.main_anim.play_full(self.cfg["lid_hold"])
+        if self.cfg["case_open_popup"]:
+            self.popup.refresh(self.state, self.my_device(), self.ear)
+            self.popup.present(True)
+        mine = self.my_device()
+        if self.cfg["auto_connect"] and mine and mine["paired"] and not mine["connected"]:
+            self.log("Case opened - connecting")
+            self.bt.submit(self.bt.connect(mine["path"]))
+
+    def on_aap_state(self, s):
+        self.aap_live = s == "connected"
+        self.aap_lbl.setText({"connected": "AAP: connected — noise control and rename go to the buds.",
+                              "disconnected": "AAP: not connected"}.get(
+            s, f"AAP not supported by these buds ({s.split(': ', 1)[-1]}). Battery comes from "
+               f"BLE adverts (10 % steps); noise control is unavailable; rename is local only."))
+        self._update_settings_enabled()
+
+    def on_aap_battery(self, st: PodState):
+        if st.source == "AAP-ear":
+            self.ear = (st.left_in_ear, st.right_in_ear)
+        else:
+            if self.state:
+                st.model = self.state.model
+                # A pod in the case may be missing from the AAP packet; keep the advert value.
+                for side in ("left", "right", "case"):
+                    if getattr(st, side) is None:
+                        setattr(st, side, getattr(self.state, side))
+            self.state = st
+        self._render()
+
+    def on_aap_noise(self, mode):
+        i = self.noise.findData(mode)
+        if i >= 0:
+            self.noise.setCurrentIndex(i)
+
+    def _connected(self):
+        d = self.my_device()
+        return bool(d and d["connected"])
+
+    def on_lid_closed(self, addr):
+        if addr == self.cfg["device_mac"].upper() and self.case_visible:
+            self.log("Lid closed")
+            self._case_closed()
+
+    def _case_closed(self):
+        self.case_visible = False
+        self.main_anim.play_to("closed")
+        self.popup.case_closed()
+
+    def on_tick(self):
+        if self.case_visible and not self._connected() and time.monotonic() - self.last_advert > CASE_GAP:
+            # No adverts and not connected: case closed or out of range.
+            self._case_closed()
+        if self._connected():
+            self.last_advert = max(self.last_advert, time.monotonic() - 1)   # keep the state alive
+        if self.state and self.state.source == "advert" and time.monotonic() - self.last_advert > 60:
+            # No adverts for a minute: the case is closed / out of range.
+            self.state = None
+            self._render()
+
+    def _min_pct(self):
+        st = self.state
+        vals = [v for v in (st.left, st.right) if v is not None] if st else []
+        return min(vals) if vals else None
+
+    def _summary(self):
+        st = self.state
+        f = lambda v, c: "--" if v is None else f"{v}%{'⚡' if c else ''}"
+        return (f"L {f(st.left, st.left_charging)}  R {f(st.right, st.right_charging)}  "
+                f"Case {f(st.case, st.case_charging)}")
+
+    def _render(self):
+        st = self.state
+        self.popup.refresh(st, self.my_device(), self.ear)
+        if not st:
+            for c in (self.card_l, self.card_r, self.card_c):
+                c.set(None)
+            self.model_lbl.setText("Open the case near this computer...")
+            self.src_lbl.setText("")
+            self.tray.setIcon(tray_icon(None))
+            self.tray.setToolTip(APP_NAME)
+            self.tray_status.setText("No AirPods seen")
+            return
+        ear = lambda v: "" if v is None else ("in ear" if v else "")
+        self.card_l.set(st.left, st.left_charging, ear(self.ear[0]))
+        self.card_r.set(st.right, st.right_charging, ear(self.ear[1]))
+        self.card_c.set(st.case, st.case_charging)
+        self.model_lbl.setText(st.model or "AirPods")
+        src = ("AAP connection (1 % steps)" if st.source == "AAP"
+               else f"BLE broadcast, 10 % steps, signal {st.rssi} dBm")
+        self.src_lbl.setText(f"Source: {src}")
+        self.tray.setIcon(tray_icon(self._min_pct()))
+        self.tray.setToolTip(f"{st.model}\n{self._summary()}")
+        self.tray_status.setText(self._summary())
+        low = self.cfg["low_battery"]
+        newly, lows = False, []
+        for side, v, chg in (("Left", st.left, st.left_charging), ("Right", st.right, st.right_charging)):
+            if v is not None and v <= low and not chg:
+                lows.append(f"{side} {v}%")
+                if side not in self.notified_low:
+                    self.notified_low.add(side)
+                    newly = True
+            elif v is not None and (v > low + 5 or chg):
+                self.notified_low.discard(side)
+        if newly:
+            self.popup.present(self.case_visible)
+        if self.popup.isVisible() and self.popup.warn.isVisible() or newly:
+            self.popup.set_warning(("Battery low: " + ", ".join(lows)) if lows else "")
+
+    def closeEvent(self, e):
+        if self.tray.isVisible():
+            self.hide()
+            e.ignore()
+        else:
+            e.accept()
+
+
+def main():
+    ap = argparse.ArgumentParser(description=APP_NAME)
+    ap.add_argument("--simulate", action="store_true", help="fake data for UI testing")
+    ap.add_argument("--minimized", action="store_true", help="start hidden in the tray")
+    args = ap.parse_args()
+    app = QApplication(sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setDesktopFileName("airpods-manager")
+    app.setQuitOnLastWindowClosed(False)
+    w = MainWindow(simulate=args.simulate)
+    if not (args.minimized or w.cfg["start_minimized"]):
+        w.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

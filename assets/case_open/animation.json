@@ -1,0 +1,14 @@
+{
+  "_comment": "Frame numbers refer to the PNG files. The render runs backwards, so playback goes from closed_frame down to out_frame.",
+  "fps": 30,
+  "closed_frame": 90,
+  "open_frame": 58,
+  "out_frame": 1,
+  "crop": [
+    46,
+    24,
+    318,
+    272
+  ],
+  "_crop": "x, y, width, height of the area of the 400x400 frames the animation uses"
+}

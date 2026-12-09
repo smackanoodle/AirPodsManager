@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=AirPods Manager
+Comment=Pairing, settings and battery for AirPods-compatible earbuds
+Exec=@DIR@/airpods-manager
+Icon=audio-headphones
+Categories=Settings;HardwareSettings;AudioVideo;
