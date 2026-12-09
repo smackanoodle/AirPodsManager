@@ -58,12 +58,14 @@ The animation is a set of **poses** joined by rendered **clips**:
 
 `assets/animation.json` lists the clips. Each clip gives its frame folder, the frame numbers at each end (`from`, `to`), and the two poses it joins (`a`, `b`). To reach the pose that matches the buds, the app plays the shortest chain of clips, forwards or backwards. If a bud changes state mid-clip, it turns around.
 
-The frames are RGBA PNGs named `NNNN.png`. You can also set the frame rate and an optional crop. To add a transition, such as the right bud coming out while the left is already out, render it, drop the frames in a new folder under `assets/`, and add a clip from `left` to `both`.
+The included clips are the lid opening, both buds coming out together, each bud coming out on its own, and each bud coming out while the other is already out. So every change of bud state has a direct clip.
+
+The frames are RGBA PNGs named `NNNN.png`. You can also set the frame rate and an optional crop. To add a transition, render it, drop the frames in a new folder under `assets/`, and add a clip joining its two poses.
 
 ## Credits
 
 - Code: written by **Claude** (Anthropic's AI model, via Claude Code), directed and tested by [smackanoodle](https://github.com/smackanoodle).
-- Case opening animation made by smackanoodle, using ["Airpods II gen."](https://sketchfab.com/3d-models/airpods-ii-gen-b50a4b00ce514ba9a18b943683a34a93) by Satanmanjoke, licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). The model was animated and rendered in Blender. The frames in `assets/case_open/` are those renders, and the 3D model itself is not included.
+- Case opening animation made by smackanoodle, using ["Airpods II gen."](https://sketchfab.com/3d-models/airpods-ii-gen-b50a4b00ce514ba9a18b943683a34a93) by Satanmanjoke, licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). The model was animated and rendered in Blender. The frame folders in `assets/` are those renders, and the 3D model itself is not included.
 - Protocol references:
   - Airoha RACE framing and UUIDs from [race-toolkit](https://github.com/auracast-research/race-toolkit) (ERNW / auracast-research).
   - AAP from [LibrePods](https://github.com/kavishdevar/librepods).

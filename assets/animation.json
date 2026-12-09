@@ -36,6 +36,20 @@
       "to": 1,
       "a": "in",
       "b": "right"
+    },
+    "left_after_right": {
+      "dir": "left_after_right",
+      "from": 90,
+      "to": 1,
+      "a": "right",
+      "b": "both"
+    },
+    "right_after_left": {
+      "dir": "right_after_left",
+      "from": 90,
+      "to": 1,
+      "a": "left",
+      "b": "both"
     }
   }
 }

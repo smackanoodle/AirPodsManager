@@ -603,7 +603,7 @@ def tray_icon(pct):
 
 
 # --------------------------------------------------------------------------- case animation + popup
-@functools.lru_cache(maxsize=160)
+@functools.lru_cache(maxsize=256)
 def _frame(path: str, crop: tuple | None, size: int, dpr: float) -> QPixmap:
     """Load, crop and scale one animation frame (shared between widgets, bounded memory)."""
     pm = QPixmap(path)
