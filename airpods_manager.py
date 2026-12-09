@@ -425,6 +425,10 @@ class AapClient:
         # lists the primary bud first, so its order tells us which side is primary.
         self.primary_left = False
         self.last_ear = None
+        # In-case state per bud. Rep buds never send ear value 2 ("in case"); instead the
+        # battery message marks a bud in the case as charging (01) or not connected (04),
+        # and a bud out of the case as discharging (02).
+        self.in_case = {"left": None, "right": None}
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
@@ -525,11 +529,14 @@ class AapClient:
                 charging = status == 0x01
                 if kind == 0x04:
                     st.left, st.left_charging = (level if ok else None), charging
+                    self.in_case["left"] = status != 0x02
                 elif kind == 0x02:
                     st.right, st.right_charging = (level if ok else None), charging
+                    self.in_case["right"] = status != 0x02
                 elif kind == 0x08:
                     st.case, st.case_charging = (level if ok else None), charging
             self.sig.aap_battery.emit(st)
+            self._emit_ear(*(self.last_ear or (None, None)))
         elif op == 0x06 and len(p) >= 8:     # ear detection: 0 in ear, 1 out, 2 in case
             self.last_ear = (p[6], p[7])
             self._emit_ear(p[6], p[7])
@@ -540,7 +547,11 @@ class AapClient:
         left, right = (primary, secondary) if self.primary_left else (secondary, primary)
         st = PodState(source="AAP-ear")
         st.left_in_ear, st.right_in_ear = left == 0, right == 0
-        st.left_in_case, st.right_in_case = left == 2, right == 2
+        # Ear value 2 means "in case" on real AirPods; otherwise use the battery status.
+        st.left_in_case = left == 2 or (left != 0 and bool(self.in_case["left"]))
+        st.right_in_case = right == 2 or (right != 0 and bool(self.in_case["right"]))
+        if self.in_case["left"] is None and self.in_case["right"] is None and 2 not in (left, right):
+            return                       # no in-case info yet: don't guess
         self.sig.aap_battery.emit(st)
 
 
@@ -1406,8 +1417,8 @@ class MainWindow(QMainWindow):
             self._on_case_opened()
 
     def _start_anim(self, anim):
-        """Open the lid; then each half follows its bud's in-case status from AAP.
-        Without ear detection, fall back to: pause on the open lid, then both buds out.
+        """Open the lid; then each bud follows its in-case status from AAP.
+        Without AAP, fall back to: pause on the open lid, then both buds out.
         Returns the expected play time in seconds (for the popup's auto-hide)."""
         if self.buds_out is not None:
             anim.open_lid()
@@ -1416,10 +1427,13 @@ class MainWindow(QMainWindow):
         mine = self.my_device()
         expect_aap = bool(mine and mine["paired"] and self.cfg["use_aap"]
                           and mine["mac"] not in self.aap.unsupported)
-        # AAP needs a few seconds to connect after the lid opens; wait for it before faking it.
-        hold = max(self.cfg["lid_hold"], AAP_WAIT) if expect_aap else self.cfg["lid_hold"]
-        anim.play_full(hold)
-        return anim.duration(hold)
+        if expect_aap:
+            # AAP connects a few seconds after the lid opens; each bud then comes out
+            # when it reports leaving the case. Don't fake a pull-out meanwhile.
+            anim.open_lid()
+            return anim.duration(AAP_WAIT)
+        anim.play_full(self.cfg["lid_hold"])
+        return anim.duration(self.cfg["lid_hold"])
 
     def _on_case_opened(self):
         self._start_anim(self.main_anim)
@@ -1550,7 +1564,27 @@ class MainWindow(QMainWindow):
             e.accept()
 
 
+def _log_errors():
+    """Write uncaught errors to ~/.cache/airpods-manager/error.log and keep running.
+    (PyQt6 otherwise aborts the whole app on an exception in a slot.)"""
+    import traceback
+    path = Path.home() / ".cache" / "airpods-manager" / "error.log"
+
+    def hook(*exc):
+        text = "".join(traceback.format_exception(*exc))
+        sys.stderr.write(text)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with path.open("a") as f:
+                f.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')}\n{text}")
+        except OSError:
+            pass
+    sys.excepthook = hook
+    threading.excepthook = lambda a: hook(a.exc_type, a.exc_value, a.exc_traceback)
+
+
 def main():
+    _log_errors()
     ap = argparse.ArgumentParser(description=APP_NAME)
     ap.add_argument("--simulate", action="store_true", help="fake data for UI testing")
     ap.add_argument("--minimized", action="store_true", help="start hidden in the tray")
