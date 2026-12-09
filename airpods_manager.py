@@ -64,6 +64,7 @@ DEFAULT_CONFIG = {
     "low_battery": 20,         # notify when a bud drops to this %
     "start_minimized": False,
     "use_aap": True,
+    "aap_macs": [],            # buds that have answered over AAP before (never written off)
 }
 
 APPLE_CID = 0x004C
@@ -173,6 +174,7 @@ class Bus(QObject):
     lid_closed = pyqtSignal(str)            # address that sent the short "closing" message
     devices = pyqtSignal(list)              # list of dicts from BlueZ
     log = pyqtSignal(str)
+    aap_verified = pyqtSignal(str)          # MAC answered over AAP (remember it)
     aap_state = pyqtSignal(str)             # "connected" / "unsupported: ..." / "disconnected"
     aap_battery = pyqtSignal(object)        # PodState
     aap_noise = pyqtSignal(int)
@@ -424,6 +426,9 @@ class AapClient:
         self.stop = threading.Event()
         self.thread = None
         self.unsupported = set()   # MACs that refused AAP this session
+        self.known_good = set()    # MACs that have spoken AAP before: always retry these
+        self.fails = {}            # MAC -> failed attempts in a row
+        self.retry_at = 0.0
         # The ear message lists primary, secondary - not left, right. The battery message
         # lists the primary bud first, so its order tells us which side is primary.
         self._reset_session()
@@ -444,7 +449,7 @@ class AapClient:
         return self.thread is not None and self.thread.is_alive()
 
     def start(self, mac):
-        if self.running() or mac in self.unsupported:
+        if self.running() or mac in self.unsupported or time.monotonic() < self.retry_at:
             return
         self.mac = mac
         self.stop.clear()
@@ -480,8 +485,7 @@ class AapClient:
             s.settimeout(6)
             s.connect((self.mac, AAP_PSM))
         except OSError as e:
-            self.unsupported.add(self.mac)
-            self.sig.aap_state.emit(f"unsupported: {e.strerror or e}")
+            self._failed(e.strerror or str(e))
             return
         self.sock = s
         try:
@@ -496,12 +500,16 @@ class AapClient:
                     pkt = s.recv(1024)
                 except socket.timeout:
                     if not got_any and time.monotonic() > deadline:
-                        self.unsupported.add(self.mac)
-                        self.sig.aap_state.emit("unsupported: channel opened but no AAP replies")
+                        self._failed("channel opened but no AAP replies")
                         return
                     continue
                 if not pkt:
                     break
+                if not got_any:
+                    self.fails.pop(self.mac, None)
+                    if self.mac not in self.known_good:
+                        self.known_good.add(self.mac)
+                        self.sig.aap_verified.emit(self.mac)
                 got_any = True
                 if AAP_LOG:
                     AAP_LOG.parent.mkdir(parents=True, exist_ok=True)
@@ -519,6 +527,18 @@ class AapClient:
             self._reset_session()
             if self.mac not in self.unsupported:
                 self.sig.aap_state.emit("disconnected")
+
+    def _failed(self, reason):
+        """A connect attempt failed. Buds that just woke up often refuse the first try, so
+        retry; only write a MAC off after several failures, and never one that has
+        answered before."""
+        n = self.fails[self.mac] = self.fails.get(self.mac, 0) + 1
+        self.retry_at = time.monotonic() + 3
+        if self.mac not in self.known_good and n >= 3:
+            self.unsupported.add(self.mac)
+            self.sig.aap_state.emit(f"unsupported: {reason}")
+        else:
+            self.sig.log.emit(f"AAP attempt {n} failed ({reason}); retrying")
 
     def _parse(self, p: bytes):
         if len(p) < 7 or p[:4] != b"\x04\x00\x04\x00":
@@ -1050,6 +1070,12 @@ class MainWindow(QMainWindow):
         self.sig = Bus()
         self.bt = BluetoothWorker(self.sig, simulate)
         self.aap = AapClient(self.sig)
+        self.aap.known_good.update(m.upper() for m in self.cfg.get("aap_macs", []))
+        if LEVELS_FILE.exists():   # levels saved from AAP: those buds have answered before
+            try:
+                self.aap.known_good.add(json.loads(LEVELS_FILE.read_text())["mac"].upper())
+            except (OSError, ValueError, KeyError, AttributeError):
+                pass
         self.devices = []
         self.state = None            # latest PodState (merged)
         self.last_advert = 0.0
@@ -1076,6 +1102,7 @@ class MainWindow(QMainWindow):
         self.sig.devices.connect(self.on_devices)
         self.sig.log.connect(self.log)
         self.sig.aap_state.connect(self.on_aap_state)
+        self.sig.aap_verified.connect(self._aap_verified)
         self.sig.aap_battery.connect(self.on_aap_battery)
         self.sig.aap_noise.connect(self.on_aap_noise)
         self.sig.race_info.connect(lambda t: self.race_out.append(t))
@@ -1582,7 +1609,14 @@ class MainWindow(QMainWindow):
         self.main_anim.play_to("closed")
         self.popup.case_closed()
 
+    def _aap_verified(self, mac):
+        if mac not in self.cfg["aap_macs"]:
+            self._set_cfg("aap_macs", self.cfg["aap_macs"] + [mac])
+
     def on_tick(self):
+        mine = self.my_device()
+        if mine and mine["connected"] and self.cfg["use_aap"] and not self.simulate:
+            self.aap.start(mine["mac"])          # retries a failed attempt (rate-limited)
         if self.case_visible and not self._connected() and time.monotonic() - self.last_advert > CASE_GAP:
             # No adverts and not connected: case closed or out of range.
             self._case_closed()
