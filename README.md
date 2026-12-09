@@ -59,7 +59,7 @@ To swap in your own render, replace the PNGs and edit the JSON.
 ## Credits
 
 - Code: written by **Claude** (Anthropic's AI model, via Claude Code), directed and tested by [smackanoodle](https://github.com/smackanoodle).
-- Case animation: animated and rendered in Blender by smackanoodle, using a freely shared third-party AirPods (2nd gen) 3D model.
+- Case opening animation made by smackanoodle, using "Airpods II gen." by Satanmanjoke, licensed under [Creative Commons Attribution 4.0](https://creativecommons.org/licenses/by/4.0/). The model was animated and rendered in Blender. The frames in `assets/case_open/` are those renders, and the 3D model itself is not included.
 - Protocol references:
   - Airoha RACE framing and UUIDs from [race-toolkit](https://github.com/auracast-research/race-toolkit) (ERNW / auracast-research).
   - AAP from [LibrePods](https://github.com/kavishdevar/librepods).
