@@ -36,7 +36,7 @@ from PyQt6.QtGui import (QAction, QColor, QCursor, QFont, QGuiApplication, QIcon
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
                              QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
                              QListWidget, QListWidgetItem, QMainWindow, QMenu,
-                             QMessageBox, QProgressBar, QPushButton, QSpinBox,
+                             QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox,
                              QSystemTrayIcon, QTabWidget, QTextEdit, QVBoxLayout,
                              QWidget)
 
@@ -65,6 +65,8 @@ DEFAULT_CONFIG = {
     "start_minimized": False,
     "use_aap": True,
     "aap_macs": [],            # buds that have answered over AAP before (never written off)
+    "ca_duck": True,           # lower the volume while conversation awareness hears you talk
+    "ca_level": 30,            # ... to this % of the current volume
 }
 
 APPLE_CID = 0x004C
@@ -87,6 +89,38 @@ AAP_PSM = 0x1001
 AAP_HANDSHAKE = bytes.fromhex("00000400010002000000000000000000")
 AAP_NOTIFY_ALL = bytes.fromhex("040004000F00FFFFFEFF")
 NOISE_MODES = {1: "Off", 2: "Noise cancellation", 3: "Transparency", 4: "Adaptive"}
+# Unlocks adaptive transparency and conversation awareness during playback on newer
+# AirPods. Only sent to buds that report settings beyond noise control (reps don't).
+AAP_FEATURES = bytes.fromhex("040004004D00FF00000000000000")
+
+# AAP control settings (op 0x09 identifiers), per LibrePods' docs/control_commands.md.
+# The Settings tab shows only those the connected buds report. Untested on real AirPods.
+AAP_TOGGLES = [   # 1 = on, 2 = off
+    (0x28, "Conversation awareness", "Lowers your audio and lets in sound when you start talking."),
+    (0x26, "Personalized volume", "Adjusts the volume to your surroundings."),
+    (0x1B, "Noise cancellation with one AirPod", ""),
+    (0x34, 'Allow the "Off" noise control mode', ""),
+    (0x0A, "Automatic ear detection", ""),
+    (0x25, "Swipe to change volume", ""),
+    (0x35, "Pause media when you fall asleep", ""),
+    (0x31, "Case sounds", ""),
+    (0x1C, "Reverse Digital Crown direction", ""),
+]
+AAP_LEVELS = [    # 0-100
+    (0x2E, "Adaptive noise level", "How much outside noise Adaptive mode lets through: lower = more."),
+    (0x1F, "Headphone tone volume", ""),
+    (0x40, "Case sound volume", ""),
+]
+_SPEED = [(0, "Default"), (1, "Slower"), (2, "Slowest")]
+_LENGTH = [(0, "Default"), (1, "Longer"), (2, "Longest")]
+AAP_CHOICES = [
+    (0x17, "Press speed", _SPEED),
+    (0x18, "Press and hold duration", _LENGTH),
+    (0x23, "Volume swipe length", _LENGTH),
+    (0x01, "Microphone", [(0, "Automatic"), (1, "Always right"), (2, "Always left")]),
+]
+AAP_HOLD = [(1, "Noise control"), (5, "Siri")]                 # 0x16: [right, left]
+AAP_CYCLE = [(0x01, "Off"), (0x02, "Noise cancellation"), (0x04, "Transparency"), (0x08, "Adaptive")]  # 0x1A bitmask
 
 
 def load_config():
@@ -178,6 +212,9 @@ class Bus(QObject):
     aap_state = pyqtSignal(str)             # "connected" / "unsupported: ..." / "disconnected"
     aap_battery = pyqtSignal(object)        # PodState
     aap_noise = pyqtSignal(int)
+    aap_setting = pyqtSignal(int, int, int)  # identifier, data1, data2 (op 0x09)
+    aap_info = pyqtSignal(list)             # name, model, manufacturer, serial, firmware... (op 0x1D)
+    aap_speech = pyqtSignal(int)            # conversation awareness level (op 0x4B)
     race_info = pyqtSignal(str)
     pair_done = pyqtSignal(str, str)        # (paired MAC, "") or ("", error message)
 
@@ -516,6 +553,7 @@ class AapClient:
         # Until the buds say otherwise, assume both are in the case: the case was just
         # opened with them inside, which is how a connection usually starts.
         self.in_case = {"left": True, "right": True}
+        self.features_sent = False
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
@@ -544,7 +582,11 @@ class AapClient:
                 self.sig.log.emit(f"AAP send failed: {e}")
 
     def set_noise(self, mode: int):
-        self.send(bytes([0x04, 0, 0x04, 0, 0x09, 0, 0x0D, mode, 0, 0, 0]))
+        self.set_control(0x0D, mode)
+
+    def set_control(self, ident: int, d1: int, d2: int = 0):
+        """Control command (op 0x09): [identifier, data1, data2, 0, 0]."""
+        self.send(bytes([0x04, 0, 0x04, 0, 0x09, 0, ident & 0xFF, d1 & 0xFF, d2 & 0xFF, 0, 0]))
 
     def rename(self, name: str):
         n = name.encode()[:32]
@@ -650,8 +692,22 @@ class AapClient:
         elif op == 0x06 and len(p) >= 8:     # ear detection: 0 in ear, 1 out, 2 in case
             self.last_ear = (p[6], p[7])
             self._emit_ear(p[6], p[7])
-        elif op == 0x09 and p[6] == 0x0D and len(p) >= 8:
-            self.sig.aap_noise.emit(p[7])
+        elif op == 0x09 and len(p) >= 8:     # control command / setting report
+            ident, d1, d2 = p[6], p[7], (p[8] if len(p) > 8 else 0)
+            if ident == 0x0D:
+                self.sig.aap_noise.emit(d1)
+            else:
+                if not self.features_sent:
+                    self.features_sent = True   # real AirPods: unlock adaptive / CA
+                    self.send(AAP_FEATURES)
+                self.sig.aap_setting.emit(ident, d1, d2)
+        elif op == 0x1D:                     # device info: NUL-separated strings
+            fields = [f.decode("utf-8", "replace") for f in p[6:].split(b"\x00")]
+            fields = [f for f in fields if f and f.isprintable()]
+            if len(fields) >= 3:
+                self.sig.aap_info.emit(fields)
+        elif op == 0x4B and len(p) >= 10:    # conversation awareness: wearer speaking
+            self.sig.aap_speech.emit(p[9])
 
     def _emit_ear(self, primary, secondary):
         left, right = (primary, secondary) if self.primary_left else (secondary, primary)
@@ -1192,6 +1248,9 @@ class MainWindow(QMainWindow):
         self.sig.aap_verified.connect(self._aap_verified)
         self.sig.aap_battery.connect(self.on_aap_battery)
         self.sig.aap_noise.connect(self.on_aap_noise)
+        self.sig.aap_setting.connect(self.on_aap_setting)
+        self.sig.aap_info.connect(self.on_aap_info)
+        self.sig.aap_speech.connect(self.on_aap_speech)
         self.sig.race_info.connect(lambda t: self.race_out.append(t))
         self.sig.pair_done.connect(self.on_pair_done)
 
@@ -1285,6 +1344,18 @@ class MainWindow(QMainWindow):
         self.aap_lbl.setStyleSheet("color: gray")
         f.addRow(self.aap_lbl)
         v.addWidget(g)
+
+        # Filled from the settings the connected buds report (real AirPods); hidden otherwise.
+        self.aap_box = QGroupBox("AirPods settings (experimental)")
+        self.aap_form = QFormLayout(self.aap_box)
+        self.aap_box.hide()
+        v.addWidget(self.aap_box)
+        self.aap_settings = {}       # id -> [d1, d2], as reported by the buds
+        self.aap_info_fields = None
+        self._aap_ids_shown = None
+        self._aap_updaters = []
+        self._aap_logged = False
+        self.ducked = None
 
         g2 = QGroupBox("App behaviour")
         f2 = QFormLayout(g2)
@@ -1654,6 +1725,7 @@ class MainWindow(QMainWindow):
             # The buds' ear and in-case values are only valid while the link is up.
             self.buds_out = None
             self.ear = (None, None)
+            self._clear_aap_box()
             self._render()
         self.aap_lbl.setText({"connected": "AAP: connected — noise control and rename go to the buds.",
                               "disconnected": "AAP: not connected"}.get(
@@ -1716,6 +1788,188 @@ class MainWindow(QMainWindow):
         i = self.noise.findData(mode)
         if i >= 0:
             self.noise.setCurrentIndex(i)
+        self._log_aap_settings_soon()
+
+    # ---- AAP settings reported by real AirPods
+    def on_aap_setting(self, ident, d1, d2):
+        self.aap_settings[ident] = [d1, d2]
+        self._log_aap_settings_soon()
+        self._build_aap_box()
+
+    def on_aap_info(self, fields):
+        info = dict(zip(("name", "model", "manufacturer", "serial", "firmware"), fields))
+        if info != self.aap_info_fields:
+            self.aap_info_fields = info
+            self.log(f"Buds identify as {info.get('name')!r} model {info.get('model')} firmware {info.get('firmware')}")
+            self._aap_ids_shown = None
+            self._build_aap_box()
+
+    def _log_aap_settings_soon(self):
+        """One log line for bug reports: which settings these buds report (after the dump)."""
+        if self._aap_logged:
+            return
+        self._aap_logged = True
+
+        def write():
+            if self.aap_live:
+                extra = " ".join(f"{k:02x}={v[0]:02x}{v[1]:02x}" for k, v in sorted(self.aap_settings.items()))
+                self.log(f"Buds report AAP settings: noise control={self.noise.currentData()}"
+                         + (f", {extra}" if extra else " only"))
+        QTimer.singleShot(3000, write)
+
+    def _send_setting(self, ident, d1, d2=0):
+        if not self.aap_live or ident not in self.aap_settings:
+            return
+        self.aap.set_control(ident, d1, d2)
+        self.aap_settings[ident] = [d1, d2]      # the buds echo it back to confirm
+        self.log(f"Set AAP setting {ident:02x} to {d1:02x}{d2:02x}")
+        self._build_aap_box()
+
+    def _clear_aap_box(self):
+        self.aap_settings, self.aap_info_fields, self._aap_logged = {}, None, False
+        self._aap_ids_shown = None
+        self._restore_volume()
+        self._build_aap_box()
+
+    def _build_aap_box(self):
+        """Rebuild the rows when the set of reported settings changes; otherwise just
+        refresh the values (so a slider being dragged isn't torn down)."""
+        st = self.aap_settings
+        ids = (tuple(sorted(st)), bool(self.aap_info_fields))
+        if ids == self._aap_ids_shown:
+            for upd in self._aap_updaters:
+                upd()
+            return
+        self._aap_ids_shown = ids
+        self._aap_updaters = []
+        while self.aap_form.rowCount():
+            self.aap_form.removeRow(0)
+        if not st and not self.aap_info_fields:
+            self.aap_box.hide()
+            return
+        val = lambda i, k=0: st.get(i, [0, 0])[k]
+        info = self.aap_info_fields
+        if info:
+            self.aap_form.addRow(QLabel(f"<b>{info.get('name', 'AirPods')}</b> — model {info.get('model', '?')}, "
+                                        f"firmware {info.get('firmware', '?')}"))
+
+        def check(text, get, put, tip=""):
+            cb = QCheckBox(text, toolTip=tip)
+            cb.toggled.connect(put)
+            self._aap_updaters.append(lambda: (cb.blockSignals(True), cb.setChecked(get()), cb.blockSignals(False)))
+            self.aap_form.addRow(cb)
+            return cb
+
+        def combo(label, opts, get, put):
+            c = QComboBox()
+            for data, text in opts:
+                c.addItem(text, data)
+            c.activated.connect(lambda _i: put(c.currentData()))
+            self._aap_updaters.append(lambda: c.setCurrentIndex(max(0, c.findData(get()))))
+            self.aap_form.addRow(label + ":", c)
+
+        for ident, text, tip in AAP_TOGGLES:
+            if ident in st:
+                check(text, lambda i=ident: val(i) == 1, lambda on, i=ident: self._send_setting(i, 1 if on else 2), tip)
+                if ident == 0x28:
+                    check(f"Lower my volume to {self.cfg['ca_level']}% while I talk",
+                          lambda: val(0x28) == 1 and self.cfg["ca_duck"],
+                          lambda on: self._set_cfg("ca_duck", on))
+        for ident, text, tip in AAP_LEVELS:
+            if ident in st:
+                row = QHBoxLayout()
+                sl = QSlider(Qt.Orientation.Horizontal, minimum=0, maximum=100, singleStep=5, pageStep=10, toolTip=tip)
+                num = QLabel()
+                num.setMinimumWidth(32)
+                sl.valueChanged.connect(lambda v, n=num: n.setText(str(v)))
+                # Send on release (or keyboard steps), not on every pixel of a drag.
+                sl.sliderReleased.connect(lambda i=ident, s_=sl: self._send_setting(i, s_.value()))
+                sl.valueChanged.connect(lambda v, i=ident, s_=sl: None if s_.isSliderDown() else self._send_setting(i, v))
+
+                def upd(s_=sl, n=num, i=ident):
+                    if not s_.isSliderDown():
+                        s_.blockSignals(True)
+                        s_.setValue(val(i))
+                        s_.blockSignals(False)
+                        n.setText(str(val(i)))
+                self._aap_updaters.append(upd)
+                row.addWidget(sl, 1)
+                row.addWidget(num)
+                self.aap_form.addRow(text + ":", row)
+        if 0x1A in st:
+            self.aap_form.addRow(QLabel("Press and hold cycles through:"))
+            boxes = []
+            for bit, text in AAP_CYCLE:
+                cb = QCheckBox(text)
+                cb.toggled.connect(lambda on, b=bit: self._send_setting(0x1A, val(0x1A) | b if on else val(0x1A) & ~b))
+
+                def upd(cb=cb, b=bit):
+                    mask = val(0x1A)
+                    cb.blockSignals(True)
+                    cb.setChecked(bool(mask & b))
+                    # Apple needs at least two modes in the cycle.
+                    cb.setEnabled(not (mask & b) or sum(1 for x, _ in AAP_CYCLE if mask & x) > 2)
+                    cb.blockSignals(False)
+                self._aap_updaters.append(upd)
+                boxes.append(cb)
+                self.aap_form.addRow(cb)
+        if 0x16 in st:
+            combo("Left press and hold", AAP_HOLD, lambda: val(0x16, 1), lambda d: self._send_setting(0x16, val(0x16, 0), d))
+            combo("Right press and hold", AAP_HOLD, lambda: val(0x16, 0), lambda d: self._send_setting(0x16, d, val(0x16, 1)))
+        for ident, text, opts in AAP_CHOICES:
+            if ident in st:
+                combo(text, opts, lambda i=ident: val(i), lambda d, i=ident: self._send_setting(i, d))
+        known = {0x16, 0x1A} | {t[0] for t in AAP_TOGGLES + AAP_LEVELS} | {t[0] for t in AAP_CHOICES}
+        other = [k for k in sorted(st) if k not in known]
+        if other:
+            lbl = QLabel("Other reported settings: " + " ".join(f"{k:02x}={st[k][0]:02x}{st[k][1]:02x}" for k in other))
+            lbl.setStyleSheet("color: gray")
+            lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.aap_form.addRow(lbl)
+        hint = QLabel('Untested on real AirPods. Please report how it went (with the "Buds report AAP settings" '
+                      'log line) at github.com/smackanoodle/AirPodsManager/issues.')
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        self.aap_form.addRow(hint)
+        for upd in self._aap_updaters:
+            upd()
+        self.aap_box.show()
+
+    # ---- conversation awareness: lower the volume while the wearer talks
+    def on_aap_speech(self, level):
+        if not self.cfg["ca_duck"] or self.aap_settings.get(0x28, [2])[0] != 1:
+            return
+        if level <= 2 and not self.ducked:
+            self._duck()
+        elif level >= 3 and self.ducked:
+            self._restore_volume()
+
+    def _bluez_sink(self):
+        d = self.my_device()
+        if not d:
+            return None
+        try:
+            out = subprocess.run(["pactl", "-f", "json", "list", "sinks"], capture_output=True, text=True, timeout=3).stdout
+            for k in json.loads(out or "[]"):
+                if k.get("properties", {}).get("api.bluez5.address", "").upper() == d["mac"]:
+                    return k
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def _duck(self):
+        sink = self._bluez_sink()
+        vols = [int(str(c.get("value_percent", "0")).rstrip("%")) for c in (sink or {}).get("volume", {}).values()]
+        vol = max(vols, default=0)
+        if not sink or vol <= 0:
+            return
+        self.ducked = (sink["name"], vol)
+        subprocess.run(["pactl", "set-sink-volume", sink["name"], f"{max(1, vol * self.cfg['ca_level'] // 100)}%"])
+
+    def _restore_volume(self):
+        ducked, self.ducked = getattr(self, "ducked", None), None
+        if ducked:
+            subprocess.run(["pactl", "set-sink-volume", ducked[0], f"{ducked[1]}%"])
 
     def _connected(self):
         d = self.my_device()

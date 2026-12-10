@@ -18,6 +18,12 @@ Settings also cover:
 
 If the buds speak Apple's AAP protocol (L2CAP PSM `0x1001`), the app also uses it for noise control, renaming the buds, 1% battery steps and ear detection. The Device tab has a read-only Airoha RACE probe that asks the chip for its firmware version.
 
+### Settings for real AirPods (experimental)
+
+When the buds connect, they tell AAP which settings they support, and the Settings tab shows exactly those in an **AirPods settings** group. That can include conversation awareness, adaptive noise level, press-and-hold actions and the noise-control cycle, press speed and duration, one-bud noise cancellation, personalized volume, volume swipe, tone volumes, sleep detection, microphone side, and the model and firmware. With conversation awareness on, the app lowers the AirPods' volume to 30% while you talk. Rep AirPods only report noise control, so the group doesn't appear for them.
+
+**This hasn't been tested on real AirPods yet.** It follows the protocol documented by [LibrePods](https://github.com/kavishdevar/librepods). If you have real AirPods, please [open an issue](https://github.com/smackanoodle/AirPodsManager/issues), even if everything works, with your model and the log lines that start with "Buds identify as" and "Buds report AAP settings".
+
 ## Install
 
 You need Python 3.10+, BlueZ, and PipeWire or PulseAudio (`pactl`, for the audio profile switch).
