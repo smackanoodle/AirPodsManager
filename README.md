@@ -3,6 +3,7 @@
 A Linux tray app for AirPods-compatible earbuds, including Airoha-based "rep" AirPods. It does three things:
 
 - **Pairing.** Search, pair, connect, disconnect and forget, through BlueZ. It brings its own pairing agent, so pairing doesn't wait on a desktop prompt.
+- **Pair from the popup.** Open an unpaired AirPods case near the computer and the popup offers **Pair** (also in the tray menu). It searches, pairs, trusts and connects in one go. If the buds aren't found, hold the button on the back of the case until the light flashes white and try again.
 - **Battery.** It reads the Apple "proximity pairing" BLE broadcast (manufacturer `0x004C`, type `0x07`), the same way BatteryPods and OpenPods do on Android. Nothing needs to be connected.
 - **Tray popup.** It's a frameless card next to the tray. When you open the case, it plays a rendered case animation: the lid opens, then each bud animates out when you take it out of the case. Battery rings and a Connect button sit below the animation. Closing the case plays the animation back to closed.
 

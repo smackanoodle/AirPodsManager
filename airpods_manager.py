@@ -179,6 +179,7 @@ class Bus(QObject):
     aap_battery = pyqtSignal(object)        # PodState
     aap_noise = pyqtSignal(int)
     race_info = pyqtSignal(str)
+    pair_done = pyqtSignal(str, str)        # (paired MAC, "") or ("", error message)
 
 
 class BluetoothWorker:
@@ -354,6 +355,49 @@ class BluetoothWorker:
         await self.set_prop(path, "Trusted", True)
         self.sig.log.emit("Paired and trusted. Connecting...")
         await self.connect(path)
+
+    async def pair_nearby(self, mac: str, timeout=60):
+        """Pair the AirPods whose case just opened (seen in a broadcast from `mac`).
+        Reps broadcast with their real address; real AirPods use a random one, so fall back
+        to the only unpaired AirPods-like device a search finds."""
+        started = not self.discovering
+        try:
+            if started:
+                await self.set_discovery(True)
+            t0 = time.monotonic()
+            path = None
+            while time.monotonic() - t0 < timeout and not path:
+                cands = []
+                for p, ifaces in (await self._objects()).items():
+                    d = ifaces.get("org.bluez.Device1")
+                    if not d:
+                        continue
+                    v = {k: x.value for k, x in d.items()}
+                    if v.get("Paired"):
+                        continue
+                    classic = "Class" in v      # seen over BR/EDR (audio), not just BLE
+                    if v.get("Address", "").upper() == mac and (classic or time.monotonic() - t0 > 15):
+                        path = p
+                        break
+                    if classic and "pod" in (v.get("Alias") or v.get("Name") or "").lower():
+                        cands.append((p, v.get("Address", "").upper()))
+                if not path and len(cands) == 1:
+                    path, mac = cands[0]
+                if not path:
+                    await asyncio.sleep(1)
+            if not path:
+                raise RuntimeError("AirPods not found. Hold the button on the back of the case "
+                                   "until the light flashes white, then try again.")
+            if started:
+                await self.set_discovery(False)
+                started = False
+            await self.pair(path)
+            self.sig.pair_done.emit(mac, "")
+        except Exception as e:
+            self.sig.pair_done.emit("", str(e))
+        finally:
+            if started:
+                await self.set_discovery(False)
 
     async def connect(self, path):
         await self._call(path, "org.bluez.Device1", "Connect")
@@ -1003,9 +1047,17 @@ class TrayPopup(QWidget):
             self.title.setText((device or {}).get("name") or "AirPods")
             for r in (self.ring_l, self.ring_c, self.ring_r):
                 r.set(None)
-        if not device:
-            self.status.setText("Not paired")
-            self.btn_conn.hide()
+        if not device or not device.get("paired"):
+            if self.owner.pairing:
+                self.status.setText("Pairing...")
+                self.btn_conn.hide()
+            elif self.owner.can_pair():
+                self.status.setText("Not paired")
+                self.btn_conn.setText("Pair")
+                self.btn_conn.show()
+            else:
+                self.status.setText("Not paired")
+                self.btn_conn.hide()
         else:
             self.status.setText("Connected" if device["connected"] else
                                 "Open the case to see battery" if not st else "Not connected")
@@ -1114,6 +1166,7 @@ class MainWindow(QMainWindow):
         self.state = None            # latest PodState (merged)
         self.last_advert = 0.0
         self.aap_live = False
+        self.pairing = False
         self.ear = (None, None)
         self.known = self._load_levels()     # side -> last AAP level
         # Fresh start: assume the buds are charging in the case until they report.
@@ -1140,6 +1193,7 @@ class MainWindow(QMainWindow):
         self.sig.aap_battery.connect(self.on_aap_battery)
         self.sig.aap_noise.connect(self.on_aap_noise)
         self.sig.race_info.connect(lambda t: self.race_out.append(t))
+        self.sig.pair_done.connect(self.on_pair_done)
 
         self.tick = QTimer(self, interval=1000, timeout=self.on_tick)
         self.tick.start()
@@ -1375,9 +1429,39 @@ class MainWindow(QMainWindow):
             self.on_devices(self.devices)
 
     def _toggle_connection(self):
+        if self.can_pair():
+            return self._pair_nearby()
         d = self.my_device()
         if d:
             self.bt.submit(self.bt.disconnect(d["path"]) if d["connected"] else self.bt.connect(d["path"]))
+
+    def can_pair(self):
+        """An unpaired AirPods case is open nearby (and we know its broadcast address)."""
+        mine = self.my_device()
+        return bool(self.case_visible and self.state and self.state.address
+                    and not (mine and mine["paired"]) and not self.pairing and not self.simulate)
+
+    def _pair_nearby(self):
+        self.pairing = True
+        self.popup.hide_timer.stop()          # stay up until pairing finishes
+        self.log("Pairing the AirPods case that just opened...")
+        self.bt.submit(self.bt.pair_nearby(self.state.address))
+        self._render()
+
+    def on_pair_done(self, mac, err):
+        self.pairing = False
+        if mac:
+            self._set_cfg("device_mac", mac)
+            self.log(f"Paired {mac}")
+            self.tray.showMessage(APP_NAME, "AirPods paired and connected.",
+                                  QSystemTrayIcon.MessageIcon.Information, 4000)
+        else:
+            self.log(f"Pairing failed: {err}")
+            self.tray.showMessage(APP_NAME, f"Couldn't pair: {err}",
+                                  QSystemTrayIcon.MessageIcon.Warning, 8000)
+        if self.popup.isVisible():
+            self.popup.present(True)          # restart the auto-hide
+        self._render()
 
     def _update_buttons(self, *_):
         d = self.selected_device()
@@ -1691,6 +1775,13 @@ class MainWindow(QMainWindow):
     def _render(self):
         st = self.state
         self.popup.refresh(st, self.my_device(), self.ear)
+        mine = self.my_device()
+        if self.pairing:
+            self.tray_conn.setText("Pairing...")
+        elif self.can_pair():
+            self.tray_conn.setText("Pair the open AirPods case")
+        elif mine:
+            self.tray_conn.setText("Disconnect" if mine["connected"] else "Connect")
         if not st:
             for c in (self.card_l, self.card_r, self.card_c):
                 c.set(None)
