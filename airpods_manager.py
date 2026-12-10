@@ -191,6 +191,7 @@ class BluetoothWorker:
         self.dbus = None
         self.adapter = None
         self.discovering = False
+        self.scan_paused = False   # set by the GUI: buds connected and AAP live
         self.thread = threading.Thread(target=self._run, daemon=True)
 
     def start(self):
@@ -233,16 +234,43 @@ class BluetoothWorker:
                     # Reps send 07 0F 00 <model> <address> ... as the lid shuts.
                     self.sig.lid_closed.emit(dev.address.upper())
 
+        async def devices_loop():
+            # Separate from the scanner, so a scanner failure never hides the paired buds.
+            fails = 0
+            while True:
+                try:
+                    await self.refresh_devices()
+                    fails = 0
+                except Exception as e:
+                    fails += 1
+                    if fails in (1, 10) or fails % 60 == 0:
+                        self.sig.log.emit(f"Can't read Bluetooth devices ({e}); retrying")
+                await asyncio.sleep(2)
+
+        asyncio.ensure_future(devices_loop())
+        # The broadcast scan spots the case opening. Connected buds with AAP live stop
+        # broadcasting anyway, so it pauses then: less radio time competing with audio.
         while True:
+            if self.scan_paused:
+                await asyncio.sleep(1)
+                continue
+            scanner = BleakScanner(on_adv)
             try:
-                async with BleakScanner(on_adv):
-                    while True:
-                        await self.refresh_devices()
-                        await asyncio.sleep(2)
-            except Exception as e:  # adapter off, BlueZ restart, ...
+                await scanner.start()
+                while not self.scan_paused:
+                    await asyncio.sleep(1)
+            except Exception as e:  # adapter off, BlueZ restart, LE scan refused, ...
                 self.sig.log.emit(f"Scanner stopped ({e}); retrying in 5 s")
                 await asyncio.sleep(5)
-                await self._find_adapter()
+                try:
+                    await self._find_adapter()
+                except Exception:
+                    pass
+            finally:
+                try:
+                    await scanner.stop()
+                except Exception:
+                    pass
 
     async def _simulate(self):
         # Mimics the real reps: adverts for ~2 s after the lid opens, then they connect and
@@ -1428,10 +1456,16 @@ class MainWindow(QMainWindow):
         self._update_buttons()
 
         mine = self.my_device()
-        if not self.cfg["device_mac"]:
-            # First run: adopt an already-paired AirPods-like device automatically.
-            cand = next((d for d in devs if d["paired"] and "pod" in d["name"].lower()), None)
-            if cand:
+        if not (mine and mine["paired"]):
+            # First run, or the saved buds were forgotten (re-paired buds can show up under
+            # a new address): adopt a paired AirPods-like device, or the only paired headphones.
+            paired = [d for d in devs if d["paired"]]
+            cand = next((d for d in paired if "pod" in d["name"].lower()), None)
+            if not cand and len(paired) == 1:
+                cand = paired[0]
+            if cand and cand["mac"] != self.cfg["device_mac"]:
+                if self.cfg["device_mac"]:
+                    self.log(f"Saved device {self.cfg['device_mac']} isn't paired any more; using {cand['name']}")
                 self._set_cfg("device_mac", cand["mac"])
                 mine = cand
         if mine:
@@ -1443,6 +1477,7 @@ class MainWindow(QMainWindow):
                               f"Services:<br>" + "<br>".join(mine["uuids"]))
             if mine["connected"] and self.cfg["use_aap"] and not self.simulate:
                 self.aap.start(mine["mac"])
+            self._update_scan()
             was = getattr(self, "_was_connected", None)
             if mine["connected"] != was:
                 self._was_connected = mine["connected"]
@@ -1505,9 +1540,10 @@ class MainWindow(QMainWindow):
         mine = self.my_device()
         expect_aap = bool(mine and mine["paired"] and self.cfg["use_aap"]
                           and mine["mac"] not in self.aap.unsupported)
-        if expect_aap:
+        if expect_aap or not (mine and mine["paired"]):
             # AAP connects a few seconds after the lid opens; each bud then comes out
-            # when it reports leaving the case. Don't fake a pull-out meanwhile.
+            # when it reports leaving the case. Don't fake a pull-out meanwhile. Unpaired
+            # buds nearby can't report anything, so they stay in too.
             anim.open_lid()
             return anim.duration(AAP_WAIT)
         anim.play_full(self.cfg["lid_hold"])
@@ -1523,8 +1559,13 @@ class MainWindow(QMainWindow):
             self.log("Case opened - connecting")
             self.bt.submit(self.bt.connect(mine["path"]))
 
+    def _update_scan(self):
+        mine = self.my_device()
+        self.bt.scan_paused = bool(mine and mine["connected"] and self.aap_live)
+
     def on_aap_state(self, s):
         self.aap_live = s == "connected"
+        self._update_scan()
         if not self.aap_live:
             # The buds' ear and in-case values are only valid while the link is up.
             self.buds_out = None
